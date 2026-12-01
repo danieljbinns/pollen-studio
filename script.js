@@ -8,13 +8,14 @@
   var ENTER = 'https://enter.pollinations.ai';
   var CLASSIC = 'https://image.pollinations.ai/prompt/';
   var CLASSIC_ID = '__classic__';
-  var VERSION = '3';
+  var VERSION = '4';
+  var UPLOAD_TYPES = ['image/png', 'image/jpeg', 'image/webp'], UPLOAD_MAX = 10 * 1024 * 1024, UPLOAD_TOTAL = 20 * 1024 * 1024;
   var AUTH_STATE = 'ps_oauth_state'; // only used if the popup is blocked; removed on return
   var $ = function (s) { return document.querySelector(s); };
 
   var state = {
     key: null, models: [], byId: {}, model: null, mode: 'simple', api: 'url',
-    values: {}, errors: {}, busy: null, results: [], current: -1, authState: null
+    values: {}, errors: {}, uploads: [], busy: null, results: [], current: -1, authState: null
   };
 
   // ------------------------------------------------------------------ per-model rules (from docs/registry)
@@ -142,6 +143,10 @@
     return { pricing: base, label: m.pricing_default_label || '' };
   }
   function countUrls(s) { return splitUrls(s).length; }
+  // Uploads go straight into POST /v1/images/edits as multipart files (the API turns them into data URIs);
+  // nothing is uploaded to a file host and the File objects only live in this tab's memory.
+  function canUpload(m) { return !!m && !isClassic(m) && !isVideo(m) && maxRefImages(m) > 0 && has(m.supported_endpoints || [], '/v1/images/edits'); }
+  function activeUploads() { return canUpload(state.model) ? state.uploads : []; }
   function estimate(m, v) {
     if (isClassic(m)) return { total: 0, text: 'Free', sub: 'Classic API · no key, shared rate limit', rates: [] };
     var ap = activePricing(m, v), pr = ap.pricing, units = m.pricing_units || {};
@@ -160,7 +165,7 @@
     }
     var w = num(v.width) || 1024, h = num(v.height) || 1024;
     if (m.resolutions && v.resolution && /k$/.test(v.resolution)) { var k = parseInt(v.resolution, 10) || 1; w = h = 1024 * k; }
-    var mp = (w * h) / 1e6, nref = countUrls(v.image);
+    var mp = (w * h) / 1e6, nref = countUrls(v.image) + activeUploads().length;
     if (pr.completionImageTokens) {
       var r = num(pr.completionImageTokens), u = units.completionImageTokens;
       if (u && u.unit === 'megapixel') { var perMp = r * (u.quantity || 1); total += perMp * mp; rates.push(fmt(perMp) + '/MP'); }
@@ -283,7 +288,7 @@
       state.values[fd.key] = keep !== undefined ? keep : (c.def === undefined ? '' : c.def);
     });
     $('#model').value = m.name;
-    renderCard(); renderFields(); refresh();
+    renderCard(); renderFields(); renderUploads(); refresh();
   }
   function renderCard() {
     var m = state.model, c = $('#model-card'), e = estimate(m, state.values);
@@ -359,6 +364,7 @@
         state.values[fd.key] = it.type === 'check' ? input.checked : input.value;
         if (fd.key === 'seed') setLock(input.value !== '' && Number(input.value) !== -1);
         if (fd.key === 'output_format') { renderFields(); }
+        if (fd.key === 'image') renderUploads();
         refresh();
       });
     });
@@ -389,6 +395,12 @@
     var d = activeFields().filter(function (it) { return it.fd.key === 'width'; })[0];
     if (d && !errs.width && !errs.height && d.c.rules.maxPx && Number(v.width) * Number(v.height) > d.c.rules.maxPx)
       errs.height = 'Width × height is over this model’s ' + (d.c.rules.maxPx / 1e6).toFixed(2) + ' MP limit.';
+    if (canUpload(state.model) && state.uploads.length) {
+      var maxR = maxRefImages(state.model), totalRefs = state.uploads.length + countUrls(v.image), bytes = 0;
+      state.uploads.forEach(function (u) { bytes += u.file.size; });
+      if (totalRefs > maxR) errs.uploads = 'This model takes at most ' + maxR + ' reference image' + (maxR > 1 ? 's' : '') + ' (uploads + URLs). Remove ' + (totalRefs - maxR) + '.';
+      else if (bytes > UPLOAD_TOTAL) errs.uploads = 'Uploads total ' + mb(bytes) + '; keep it under ' + mb(UPLOAD_TOTAL) + '.';
+    }
     if (v.end_frame && !splitUrls(v.start_frame).length && !errs.end_frame) errs.end_frame = 'Add a start frame too.';
     if (v.output_format === 'gif') {
       if (v.transparent) errs.transparent = 'GIFs cannot be transparent.';
@@ -399,13 +411,14 @@
   }
   function showErrors() {
     var errs = state.errors, adv = state.mode === 'adv';
+    var ue = $('#err-uploads'); if (ue) { ue.hidden = !errs.uploads; ue.textContent = errs.uploads || ''; }
     ['prompt'].concat(FIELDS.map(function (f) { return f.key; })).forEach(function (k) {
       var el = $('#err-' + k), inp = k === 'prompt' ? $('#prompt') : $('#f-' + k);
       var show = !!(errs[k] && (k !== 'prompt' || state.touched));
       if (el) { el.hidden = !show; el.textContent = show ? errs[k] : ''; }
       if (inp) inp.classList.toggle('invalid', show);
     });
-    var hidden = Object.keys(errs).filter(function (k) { return k !== 'prompt'; });
+    var hidden = Object.keys(errs).filter(function (k) { return k !== 'prompt' && k !== 'uploads'; });
     return { count: Object.keys(errs).length, hiddenAdvErr: !adv && hidden.length };
   }
 
@@ -432,6 +445,15 @@
       add(k, val);
     });
     add('seed', seedFor()); // models without seed support ignore it, but it stops the API returning a cached copy
+    var ups = activeUploads();
+    if (ups.length) {
+      // Multipart POST /v1/images/edits: the documented way to send local files.
+      var f = [['model', m.name], ['prompt', p]];
+      if (v.width && v.height) f.push(['size', v.width + 'x' + v.height]);
+      q.forEach(function (kv) { if (kv[0] !== 'model' && kv[0] !== 'width' && kv[0] !== 'height' && kv[0] !== 'aspectRatio') f.push(kv); });
+      f.push(['response_format', 'b64_json']);
+      return { edit: true, url: GEN + '/v1/images/edits', fields: f, files: ups, urls: imgs, classic: false, video: false };
+    }
     if (imgs.length) add('image', imgs.join('|')); // docs: put image= last
     var path = isVideo(m) ? '/video/' : '/image/';
     return { url: GEN + path + encodeURIComponent(p) + qs(q), classic: false, video: isVideo(m) };
@@ -450,6 +472,22 @@
   function renderApi() {
     var r = buildRequest(), out;
     var ext = r.video ? 'mp4' : 'jpg';
+    if (r.edit) {
+      var shq = function (x) { return "'" + String(x).replace(/'/g, "'\\''") + "'"; };
+      var fileNames = r.files.map(function (u, i) { return 'your-image-' + (i + 1) + '.' + (u.file.type.split('/')[1] || 'png').replace('jpeg', 'jpg'); });
+      if (state.api === 'url') out = 'POST ' + r.url + '\nAuthorization: Bearer ' + maskedKey() + '\nContent-Type: multipart/form-data\n\n' +
+        r.fields.map(function (kv) { return kv[0] + ' = ' + kv[1]; }).join('\n') + '\n' +
+        fileNames.map(function (n) { return 'image = <file: ' + n + '>'; }).join('\n') + (r.urls.length ? '\n' + r.urls.map(function (u) { return 'image = ' + u; }).join('\n') : '') +
+        '\n\n# Response: JSON { data: [{ b64_json, media_type }] }';
+      else if (state.api === 'curl') out = 'curl ' + r.url + ' \\\n  -H "Authorization: Bearer ' + maskedKey() + '" \\\n' +
+        r.fields.map(function (kv) { return '  -F ' + shq(kv[0] + '=' + kv[1]) + ' \\\n'; }).join('') +
+        fileNames.map(function (n) { return '  -F image=@' + n + ' \\\n'; }).join('') + r.urls.map(function (u) { return '  -F ' + shq('image=' + u) + ' \\\n'; }).join('') +
+        "  | jq -r '.data[0].b64_json' | base64 -d > output." + ext;
+      else out = 'const form = new FormData();\n' + r.fields.map(function (kv) { return 'form.append(' + JSON.stringify(kv[0]) + ', ' + JSON.stringify(kv[1]) + ');'; }).join('\n') + '\n' +
+        fileNames.map(function (n) { return 'form.append("image", fileInput.files[0]); // ' + n; }).join('\n') + (r.urls.length ? '\n' + r.urls.map(function (u) { return 'form.append("image", ' + JSON.stringify(u) + ');'; }).join('\n') : '') +
+        '\nconst res = await fetch("' + r.url + '", {\n  method: "POST",\n  headers: { Authorization: "Bearer ' + maskedKey() + '" },\n  body: form\n});\nconst { data } = await res.json();\nconst src = "data:" + data[0].media_type + ";base64," + data[0].b64_json;';
+      $('#api-code').textContent = out; return;
+    }
     if (state.api === 'url') out = r.url + (r.classic ? '' : '\n\n# Header: Authorization: Bearer ' + maskedKey());
     else if (state.api === 'curl') out = 'curl -L "' + r.url + '" \\\n' + (r.classic ? '' : '  -H "Authorization: Bearer ' + maskedKey() + '" \\\n') + '  -o output.' + ext;
     else out = 'const res = await fetch("' + r.url + '"' + (r.classic ? '' : ', {\n  headers: { Authorization: "Bearer ' + maskedKey() + '" }\n}') + ');\nif (!res.ok) throw new Error((await res.json()).error?.message);\nconst blob = await res.blob();\nconst src = URL.createObjectURL(blob);';
@@ -517,6 +555,13 @@
       tries++;
       var opts = { signal: ctrl.signal };
       if (!req.classic) opts.headers = { Authorization: 'Bearer ' + state.key };
+      if (req.edit) {
+        var form = new FormData();
+        req.fields.forEach(function (kv) { form.append(kv[0], kv[1]); });
+        req.files.forEach(function (u) { form.append('image', u.file, u.file.name || 'image'); });
+        req.urls.forEach(function (u) { form.append('image', u); });
+        opts.method = 'POST'; opts.body = form;
+      }
       return fetch(req.url, opts).then(function (res) {
         if (!res.ok) {
           return res.text().then(function (t) {
@@ -530,6 +575,14 @@
             throw { friendly: friendlyError(res.status, body, req.classic) };
           });
         }
+        if (req.edit) return res.json().then(function (j) {
+          var d = j && j.data && j.data[0];
+          if (!d || !(d.b64_json || d.url)) throw { friendly: 'The model returned no image. Try again.' };
+          if (d.url && !d.b64_json) return fetch(d.url).then(function (r2) { return r2.blob(); }).then(function (blob) { addResult(blob, res, m, Date.now() - t0); });
+          var bin = atob(d.b64_json), arr = new Uint8Array(bin.length);
+          for (var i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+          addResult(new Blob([arr], { type: d.media_type || 'image/png' }), res, m, Date.now() - t0);
+        });
         return res.blob().then(function (blob) { addResult(blob, res, m, Date.now() - t0); });
       });
     }
@@ -644,6 +697,53 @@
     if (/^sk_/.test(e.data.key || '')) { setKey(e.data.key); showMsg('Connected. Your key lives in this tab only.', 'ok'); }
   });
 
+  // ------------------------------------------------------------------ uploads (memory only)
+  function mb(n) { return (n / 1048576).toFixed(n < 1048576 ? 2 : 1) + ' MB'; }
+  function addFiles(list) {
+    if (!canUpload(state.model)) { showMsg('This model doesn’t take reference images. Pick one marked “≤ N reference images”.', 'error'); return; }
+    var max = maxRefImages(state.model), rejected = [];
+    Array.prototype.forEach.call(list || [], function (file) {
+      if (!file) return;
+      if (!has(UPLOAD_TYPES, file.type)) { rejected.push((file.name || 'file') + ': only PNG, JPG or WebP'); return; }
+      if (file.size > UPLOAD_MAX) { rejected.push((file.name || 'file') + ': ' + mb(file.size) + ' is over ' + mb(UPLOAD_MAX)); return; }
+      if (state.uploads.length + countUrls(state.values.image) >= max) { rejected.push((file.name || 'file') + ': this model takes at most ' + max); return; }
+      state.uploads.push({ file: file, url: URL.createObjectURL(file) });
+    });
+    showMsg(rejected.length ? 'Skipped ' + rejected.join('; ') + '.' : '', rejected.length ? 'error' : '');
+    renderUploads(); refresh();
+  }
+  function removeUpload(i) { var u = state.uploads.splice(i, 1)[0]; if (u) URL.revokeObjectURL(u.url); renderUploads(); refresh(); }
+  function renderUploads() {
+    var box = $('#upload-box'), m = state.model, ok = canUpload(m);
+    box.hidden = !ok; if (!ok) return;
+    var max = maxRefImages(m);
+    $('#upload-max').textContent = 'up to ' + max + ' · PNG, JPG, WebP · ' + mb(UPLOAD_MAX) + ' each';
+    var list = $('#upload-list'); list.innerHTML = '';
+    state.uploads.forEach(function (u, i) {
+      var d = document.createElement('div'); d.className = 'up-item';
+      d.innerHTML = '<img alt=""><span class="up-name"></span><button type="button" class="up-x" aria-label="Remove">×</button>';
+      d.querySelector('img').src = u.url; d.querySelector('.up-name').textContent = (u.file.name || 'pasted image') + ' · ' + mb(u.file.size);
+      d.querySelector('.up-x').addEventListener('click', function () { removeUpload(i); });
+      list.appendChild(d);
+    });
+    $('#upload-drop').classList.toggle('full', state.uploads.length + countUrls(state.values.image) >= max);
+  }
+  function initUploads() {
+    var drop = $('#upload-drop'), input = $('#upload-input');
+    input.addEventListener('change', function () { addFiles(input.files); input.value = ''; });
+    drop.addEventListener('click', function (e) { if (e.target === drop || e.target.closest('.up-cta')) input.click(); });
+    drop.addEventListener('keydown', function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); input.click(); } });
+    ['dragenter', 'dragover'].forEach(function (t) { drop.addEventListener(t, function (e) { e.preventDefault(); drop.classList.add('over'); }); });
+    ['dragleave', 'drop'].forEach(function (t) { drop.addEventListener(t, function (e) { e.preventDefault(); drop.classList.remove('over'); }); });
+    drop.addEventListener('drop', function (e) { addFiles(e.dataTransfer && e.dataTransfer.files); });
+    document.addEventListener('paste', function (e) {
+      if (!canUpload(state.model)) return;
+      var items = (e.clipboardData && e.clipboardData.items) || [], files = [];
+      for (var i = 0; i < items.length; i++) if (items[i].kind === 'file') { var f = items[i].getAsFile(); if (f) files.push(f); }
+      if (files.length) { e.preventDefault(); addFiles(files); }
+    });
+  }
+
   // ------------------------------------------------------------------ helpers
   function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
 
@@ -653,6 +753,7 @@
     $('#prompt').addEventListener('input', function () { state.touched = true; refresh(); });
     $('#prompt').addEventListener('keydown', function (e) { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !$('#btn-gen').disabled) generate(); });
     $('#model').addEventListener('change', function () { selectModel($('#model').value); });
+    initUploads();
     $('#model-filter').value = '';
     $('#model-filter').addEventListener('input', renderModelSelect);
     $('#tab-simple').addEventListener('click', function () { setMode('simple'); });
@@ -681,11 +782,11 @@
     $('#btn-forget').addEventListener('click', function () { setKey(null); showMsg('Key forgotten.'); });
     var tip = document.querySelector('meta[name="tip-url"]'), tv = tip && tip.content.trim();
     if (tv && /^https:\/\//.test(tv)) { $('#tip-link').href = tv; $('#tip-wrap').hidden = false; }
-    window.addEventListener('pagehide', function () { state.results.forEach(function (r) { if (!r.external) URL.revokeObjectURL(r.url); }); state.key = null; });
+    window.addEventListener('pagehide', function () { state.results.forEach(function (r) { if (!r.external) URL.revokeObjectURL(r.url); }); state.uploads.forEach(function (u) { URL.revokeObjectURL(u.url); }); state.uploads = []; state.key = null; });
     setKey(null);
     loadModels();
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init); else init();
   // test hook (no secrets exposed)
-  window.__pollenStudio = { estimate: function () { return estimate(state.model, state.values); }, request: function () { return buildRequest(); }, errors: function () { return state.errors; } };
+  window.__pollenStudio = { estimate: function () { return estimate(state.model, state.values); }, request: function () { var r = buildRequest(); return r.edit ? { edit: true, url: r.url, fields: r.fields, files: r.files.length, urls: r.urls } : r; }, errors: function () { return state.errors; } };
 })();

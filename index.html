@@ -20,8 +20,8 @@
   <!-- Optional tip jar (Ko-fi, Buy Me a Coffee...). Leave empty to keep the tip link hidden. -->
   <meta name="tip-url" content="" />
   <link rel="preconnect" href="https://gen.pollinations.ai" crossorigin />
-  <link rel="stylesheet" href="style.css?v=3" />
-  <script defer src="script.js?v=3"></script>
+  <link rel="stylesheet" href="style.css?v=4" />
+  <script defer src="script.js?v=4"></script>
 </head>
 <body>
   <header class="topbar">
@@ -65,6 +65,16 @@
       </div>
 
       <div id="model-card" class="card" aria-live="polite"></div>
+
+      <div id="upload-box" class="field" hidden>
+        <label>Reference images <span class="muted" id="upload-max"></span> <span class="tip" tabindex="0" data-tip="Add photos or pictures for this model to edit or use as a style reference: pick files, drag them here, or paste. They are sent only with your Generate request (POST /v1/images/edits) and are kept in this tab's memory, never saved or uploaded to a file host.">ⓘ</span></label>
+        <div id="upload-drop" class="drop" tabindex="0" role="button" aria-label="Add reference images">
+          <span class="up-cta">📎 <b>Choose images</b>, drag them here, or paste</span>
+          <input id="upload-input" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden />
+        </div>
+        <div id="upload-list" class="up-list"></div>
+        <span id="err-uploads" class="err" hidden></span>
+      </div>
 
       <div id="adv" hidden>
         <h3 class="sub">Parameters <span class="muted">only what this model accepts</span></h3>

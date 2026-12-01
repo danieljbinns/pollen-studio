@@ -90,3 +90,13 @@ input.invalid,select.invalid,textarea.invalid{border-color:var(--bad)}
 .seedrow input[type=number]{flex:1;min-width:0}
 .seedrow .check{margin:0;white-space:nowrap}
 select{min-height:44px}
+.drop{border:1.5px dashed var(--line);border-radius:12px;padding:14px;text-align:center;font-size:13px;color:var(--muted);cursor:pointer;background:var(--bg)}
+.drop:hover,.drop:focus,.drop.over{border-color:var(--acc);color:var(--text);outline:none}
+.drop.full{opacity:.5;pointer-events:none}
+.drop b{color:var(--acc)}
+.up-list{display:flex;flex-direction:column;gap:6px;margin-top:8px}
+.up-item{display:flex;align-items:center;gap:10px;background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:6px 8px;font-size:12px}
+.up-item img{width:44px;height:44px;object-fit:cover;border-radius:6px}
+.up-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)}
+.up-x{appearance:none;border:1px solid var(--line);background:transparent;color:var(--text);width:28px;height:28px;border-radius:8px;cursor:pointer;font-size:16px;line-height:1}
+.up-x:hover{border-color:var(--bad);color:var(--bad)}
