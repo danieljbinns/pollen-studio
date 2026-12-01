@@ -8,14 +8,14 @@
   var ENTER = 'https://enter.pollinations.ai';
   var CLASSIC = 'https://image.pollinations.ai/prompt/';
   var CLASSIC_ID = '__classic__';
-  var VERSION = '5';
+  var VERSION = '7';
   var UPLOAD_TYPES = ['image/png', 'image/jpeg', 'image/webp'], UPLOAD_MAX = 10 * 1024 * 1024, UPLOAD_TOTAL = 20 * 1024 * 1024;
   var AUTH_STATE = 'ps_oauth_state'; // only used if the popup is blocked; removed on return
   var $ = function (s) { return document.querySelector(s); };
 
   var state = {
     key: null, models: [], byId: {}, model: null, mode: 'simple', api: 'url',
-    values: {}, errors: {}, uploads: [], busy: null, results: [], current: -1, authState: null
+    values: {}, errors: {}, uploads: [], addons: [], filters: {}, publisher: '', priceIdx: -1, busy: null, results: [], current: -1, authState: null
   };
 
   // ------------------------------------------------------------------ per-model rules (from docs/registry)
@@ -23,8 +23,12 @@
     'bytedance/seedream-4.0', 'black-forest-labs/flux.2-klein-4b', 'bytedance/seedance-2.0', CLASSIC_ID];
   var TRANSPARENT_MODELS = ['openai/gpt-image-1-mini', 'openai/gpt-image-1.5', 'openai/gpt-image-2.5-flare',
     'openai/gpt-image-2.5-sunburst', 'openai/gpt-image-2.6-flare', 'openai/gpt-image-2.6-sunburst'];
+  // From gen.pollinations.ai/src/image/models: guidance_scale reaches FLUX.2 Pro/Flex (Azure) and FLUX.2 Klein; reasoning reaches Gemini 3.1 Flash (Lite) Image.
+  var GUIDANCE_MODELS = ['black-forest-labs/flux.2-pro', 'black-forest-labs/flux.2-flex', 'black-forest-labs/flux.2-klein-4b'];
+  var REASONING_MODELS = ['google/gemini-3.1-flash-image', 'google/gemini-3.1-flash-lite-image'];
   var GIF_MODELS = { 'openai/gpt-image-2.6-flare': ['png', 'webp', 'gif'], 'openai/gpt-image-2.6-sunburst': ['png', 'gif'] };
   var WIDE_RATIOS = ['21:9', '16:9', '4:3', '1:1', '3:4', '9:16'];
+  var SAFE_TOKENS = [['privacy', 'Privacy'], ['secrets', 'Secrets'], ['sexual', 'Sexual'], ['violence', 'Violence'], ['shield', 'Shield']];
   var SAFE_OPTIONS = [['', 'Off (default)'], ['true', 'Privacy + secrets'], ['nsfw', 'Sexual + violence'],
     ['privacy,secrets,sexual,violence,shield', 'All filters']];
 
@@ -81,6 +85,10 @@
         if (m.name === 'x-ai/grok-imagine-image-2.0') return { options: [['low', 'low'], ['medium', 'medium']], def: 'medium' };
         return false;
       } },
+    { key: 'guidance_scale', label: 'Guidance scale', type: 'number', help: function () { return 'How strictly the image follows your prompt (passed to the provider as guidance). Higher = closer to the prompt but can look harsher; lower = looser and more natural. Leave empty for the model default. This app allows 1–10 in steps of 0.5 (FLUX.2 Flex documents 1.5–10).'; },
+      applies: function (m) { return has(GUIDANCE_MODELS, m.name) ? { min: 1, max: 10, step: 0.5, def: '', optional: true, decimal: true } : false; } },
+    { key: 'reasoning', label: 'Thinking level', type: 'select', help: function () { return 'How much the Gemini model plans before drawing: fast = minimal thinking, balanced = model default, pro = high thinking (slower, better at complex scenes and text). Not sent with uploaded images.'; },
+      applies: function (m) { return has(REASONING_MODELS, m.name) ? { options: [['', 'Default (balanced)'], ['fast', 'Fast'], ['pro', 'Pro']], def: '' } : false; } },
     { key: 'seed', label: 'Seed', type: 'seed', help: function () { return 'Every Generate uses a new random seed, so you get a new picture each time. Tick Lock (or type a number) to reuse a seed: same seed + same settings = same image. Range 0 to 2,147,483,647; empty or -1 = random.'; },
       applies: function (m) { return has(SEED_MODELS, m.name) ? { min: -1, max: 2147483647, step: 1, def: '', optional: true } : false; } },
     { key: 'image', label: 'Reference image URL(s)', type: 'urls', full: true, help: function (c) { return 'Public http(s) image link(s) to edit or use as a style reference. One per line, up to ' + c.max + '.'; },
@@ -105,8 +113,8 @@
       applies: function (m) { return GIF_MODELS[m.name] && state.values.output_format === 'gif' ? { min: 20, max: 2000, step: 1, def: '250' } : false; } },
     { key: 'transparent', label: 'Transparent background', type: 'check', help: function () { return 'Return a PNG with a transparent background. Only GPT Image models support this; GIFs cannot be transparent.'; },
       applies: function (m) { return has(TRANSPARENT_MODELS, m.name) ? { def: false } : false; } },
-    { key: 'safe', label: 'Safety filter', type: 'select', help: function () { return 'Optional content filters. “Privacy + secrets” blocks personal data; “Sexual + violence” blocks explicit content. Off by default.'; },
-      applies: function (m) { return isClassic(m) ? false : { options: SAFE_OPTIONS, def: '' }; } }
+    { key: 'safe', label: 'Safety checks (safe)', type: 'multi', full: true, help: function (c) { return 'Pollinations’ only safety control is the safe parameter (there is no per-model tolerance slider). Each check reads your prompt text: privacy redacts names, emails, phones, addresses; secrets redacts keys and passwords; sexual, violence and shield block matching requests. Off by default.' + (c.required.length ? ' This model always runs: ' + c.required.join(', ') + ' (cannot be turned off).' : ''); },
+      applies: function (m) { return isClassic(m) ? false : { options: SAFE_TOKENS, required: (m.required_safety || []).slice(), def: '' }; } }
   ];
   function dimCfg(d) {
     var range = 'Range ' + d.min + '–' + d.max + ' px' + (d.mult > 1 ? ', multiple of ' + d.mult : '') +
@@ -187,7 +195,44 @@
     if (!rates.length) exact = false;
     return finish(m, total, exact, rates, extra, ap.label, w + '×' + h);
   }
-  function promptTokens() { return Math.max(1, Math.ceil(($('#prompt').value || '').length / 4)); }
+  function promptTokens() { return Math.max(1, Math.ceil(finalPrompt().length / 4)); }
+  // ------------------------------------------------------------------ prompt add-ons (realistic photo + people quality only)
+  var ADDONS = [
+    { g: 'Quality', items: [['sharp', 'Sharp focus', 'sharp focus'], ['detail', 'High detail', 'highly detailed'], ['fine', 'Fine detail', 'ultra-fine detail, crisp textures']] },
+    { g: 'Photo', items: [['photo', 'Photorealistic', 'photorealistic'], ['dslr', 'DSLR photo', 'shot on a DSLR camera'], ['85mm', '85mm portrait lens', '85mm portrait lens'], ['dof', 'Shallow depth of field', 'shallow depth of field, soft background bokeh'], ['natural', 'Natural light', 'natural lighting'], ['golden', 'Golden hour', 'golden hour light'], ['studio', 'Studio lighting', 'professional studio lighting'], ['soft', 'Soft light', 'soft diffused light']] },
+    { g: 'People', items: [['skin', 'Natural skin texture', 'natural skin texture'], ['eyes', 'Realistic eyes', 'realistic detailed eyes'], ['hands', 'Accurate hands', 'anatomically accurate hands'], ['pose', 'Natural pose', 'natural relaxed pose']] }
+  ];
+  function addonText(id) { for (var i = 0; i < ADDONS.length; i++) for (var j = 0; j < ADDONS[i].items.length; j++) if (ADDONS[i].items[j][0] === id) return ADDONS[i].items[j][2]; return ''; }
+  function addonParts() { return state.addons.map(addonText).filter(Boolean); }
+  function finalPrompt() {
+    var p = ($('#prompt').value || '').trim(), a = addonParts();
+    return a.length ? (p ? p.replace(/[\s,.;]+$/, '') + ', ' : '') + a.join(', ') : p;
+  }
+  function renderAddons() {
+    var box = $('#addon-chips'); if (!box) return;
+    box.innerHTML = ADDONS.map(function (g) {
+      return '<div class="fgroup"><div class="flabel">' + esc(g.g) + '</div><div class="chips">' + g.items.map(function (it) {
+        var on = has(state.addons, it[0]);
+        return '<button type="button" class="chip addon' + (on ? ' on' : '') + '" aria-pressed="' + on + '" data-a="' + it[0] + '">' + esc(it[1]) +
+          ' <span class="tip" tabindex="0" data-tip="Appends: ' + esc(it[2]) + '">ⓘ</span></button>';
+      }).join('') + '</div></div>';
+    }).join('');
+    box.querySelectorAll('.chip').forEach(function (b) {
+      b.addEventListener('click', function (e) {
+        if (e.target.classList.contains('tip')) return;
+        var id = b.dataset.a, i = state.addons.indexOf(id);
+        if (i === -1) state.addons.push(id); else state.addons.splice(i, 1);
+        renderAddons(); refresh();
+      });
+    });
+    $('#addon-count').textContent = state.addons.length ? state.addons.length + ' on' : '';
+  }
+  function renderPreview() {
+    var el = $('#prompt-preview'); if (!el) return;
+    var p = ($('#prompt').value || '').trim(), a = addonParts();
+    if (!p && !a.length) { el.innerHTML = '<span class="muted">Your final prompt appears here.</span>'; return; }
+    el.innerHTML = '<span class="pp-user">' + esc(p.replace(/[\s,.;]+$/, '') || '…') + '</span>' + a.map(function (t) { return ' <span class="pp-tag">' + esc(t) + '</span>'; }).join('');
+  }
   function finish(m, total, exact, rates, extra, label, what) {
     var text = total > 0 ? (exact ? '' : '≈ ') + fmt(total) + ' pollen' : (rates.length ? 'Varies' : 'Not listed');
     var sub = (exact ? 'per ' : 'rough estimate per ') + what + (label ? ' · ' + label + ' rate' : '') + (total > 0 ? ' · ≈ $' + fmt(total) : '');
@@ -217,7 +262,7 @@
     state.models = [classicModel()].concat(list);
     state.byId = {}; state.models.forEach(function (m) { state.byId[m.name] = m; });
     state.modelSource = source;
-    renderModelSelect();
+    renderFilters(); renderModelSelect();
     selectModel(keep && state.byId[keep] && !(state.key && keep === CLASSIC_ID) ? keep : (state.key ? defaultKeyed() : CLASSIC_ID));
     setModelStatus((source === 'live' ? 'Live list' : 'Saved snapshot (live list unreachable)') + ' · ' + list.length + ' models', source !== 'live');
   }
@@ -246,18 +291,120 @@
     if (m.community) return '3|Community image models';
     return m.paid_only ? '2|Image · paid pollen only' : '1|Image · quest pollen OK';
   }
+  // ------------------------------------------------------------------ catalog filters (derived from the live catalog; AND across groups, OR inside Output/Cost/Source/Safety)
+  var PRICE_STEPS = [0.005, 0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 1, 2, Infinity];
+  var FILTER_GROUPS = [
+    { id: 'type', label: 'Output', mode: 'or', opts: [
+      ['image', 'Image', function (m) { return !isVideo(m); }], ['video', 'Video', isVideo]] },
+    { id: 'cost', label: 'Cost', mode: 'or', opts: [
+      ['free', 'Free · no key', isClassic],
+      ['quest', 'Quest pollen OK', function (m) { return !isClassic(m) && !isVideo(m) && !m.paid_only; }],
+      ['paid', 'Paid only', function (m) { return !isClassic(m) && (isVideo(m) || !!m.paid_only); }]] },
+    { id: 'feat', label: 'Image features', mode: 'and', opts: [
+      ['ref', 'Accepts reference image', function (m) { return maxRefImages(m) > 0; }],
+      ['upload', 'Upload from device', function (m) { return canUpload(m); }],
+      ['ref5', '5+ reference images', function (m) { return maxRefImages(m) >= 5; }],
+      ['seed', 'Seed control', function (m) { return has(SEED_MODELS, m.name); }],
+      ['transparent', 'Transparent background', function (m) { return has(TRANSPARENT_MODELS, m.name); }],
+      ['gif', 'GIF / WebP output', function (m) { return !!GIF_MODELS[m.name]; }],
+      ['quality', 'Quality tiers', function (m) { return /^openai\/gpt-image/.test(m.name) || m.name === 'x-ai/grok-imagine-image-2.0'; }],
+      ['res', 'Resolution tiers', function (m) { return !isVideo(m) && (m.resolutions || []).length > 1; }],
+      ['svg', 'Vector / SVG', function (m) { return /\bsvg\b|vector/i.test((m.name || '') + ' ' + (m.title || '') + ' ' + (m.description || '')); }]] },
+    { id: 'video', label: 'Video features', mode: 'and', opts: [
+      ['audio', 'Audio', function (m) { return has(vcaps(m), 'audio_output'); }],
+      ['start', 'Start frame', function (m) { return has(vcaps(m), 'start_frame'); }],
+      ['end', 'End frame', function (m) { return has(vcaps(m), 'end_frame'); }],
+      ['vref', 'Reference video / audio', function (m) { return has(vcaps(m), 'reference_videos') || has(vcaps(m), 'reference_audios'); }],
+      ['long', '10 s+ clips', function (m) { return isVideo(m) && (m.max_duration || 0) >= 10; }],
+      ['hd', '1080p or higher', function (m) { return isVideo(m) && (m.resolutions || []).some(function (r) { return /1080p|2k|4k/.test(r); }); }]] },
+    { id: 'safety', label: 'Safety', mode: 'or', opts: [
+      ['nosafe', 'No forced checks', function (m) { return !(m.required_safety || []).length; }],
+      ['req', 'Forced safety checks', function (m) { return (m.required_safety || []).length > 0; }]] },
+    { id: 'src', label: 'Source', mode: 'or', opts: [
+      ['official', 'Official', function (m) { return !m.community; }], ['community', 'Community', function (m) { return !!m.community; }]] },
+    { id: 'health', label: 'Health', mode: 'and', opts: [
+      ['healthy', 'Healthy only (hide degraded / unknown)', function (m) { return isClassic(m) || !!(m.health && m.health.status === 'healthy'); }]] }
+  ];
+  function priceOf(m) { if (m._price === undefined) m._price = isClassic(m) ? 0 : safeTotal(m); return m._price; }
+  function searchText() { return ($('#model-filter').value || '').trim().toLowerCase(); }
+  function matchSearch(m, f) { return !f || (m.name + ' ' + (m.title || '') + ' ' + (m.aliases || []).join(' ') + ' ' + (m.publisher || '')).toLowerCase().indexOf(f) !== -1; }
+  function matchPrice(m) {
+    if (state.priceIdx < 0 || state.priceIdx >= PRICE_STEPS.length - 1) return true;
+    var p = priceOf(m); return isClassic(m) || (p > 0 && p <= PRICE_STEPS[state.priceIdx] + 1e-12);
+  }
+  function matches(m, skip) {
+    if (skip !== 'search' && !matchSearch(m, searchText())) return false;
+    if (skip !== 'publisher' && state.publisher && (m.publisher || 'Unknown') !== state.publisher) return false;
+    if (skip !== 'price' && !matchPrice(m)) return false;
+    for (var i = 0; i < FILTER_GROUPS.length; i++) {
+      var g = FILTER_GROUPS[i], act = state.filters[g.id]; if (!act || !act.length || g.id === skip) continue;
+      var preds = g.opts.filter(function (o) { return has(act, o[0]); }).map(function (o) { return o[2]; });
+      var ok = g.mode === 'or' ? preds.some(function (fn) { return safePred(fn, m); }) : preds.every(function (fn) { return safePred(fn, m); });
+      if (!ok) return false;
+    }
+    return true;
+  }
+  function safePred(fn, m) { try { return !!fn(m); } catch (e) { return false; } }
+  function activeFilterCount() {
+    var n = (state.publisher ? 1 : 0) + (state.priceIdx >= 0 && state.priceIdx < PRICE_STEPS.length - 1 ? 1 : 0);
+    Object.keys(state.filters).forEach(function (k) { n += (state.filters[k] || []).length; });
+    return n;
+  }
+  function toggleFilter(gid, oid) {
+    var a = state.filters[gid] = state.filters[gid] || [], i = a.indexOf(oid);
+    if (i === -1) a.push(oid); else a.splice(i, 1);
+    onFiltersChanged();
+  }
+  function clearFilters() { state.filters = {}; state.publisher = ''; state.priceIdx = PRICE_STEPS.length - 1; $('#model-filter').value = ''; onFiltersChanged(); }
+  function onFiltersChanged() { renderFilters(); renderModelSelect(); }
+  function renderFilters() {
+    var body = $('#filter-body'); if (!body || state.models.length < 2) return;
+    var html = '';
+    FILTER_GROUPS.forEach(function (g) {
+      var act = state.filters[g.id] || [], chips = '';
+      g.opts.forEach(function (o) {
+        var total = state.models.filter(function (m) { return safePred(o[2], m); }).length;
+        if (!total) return; // only offer options some model actually has
+        var n = state.models.filter(function (m) { return (g.mode === 'or' ? matches(m, g.id) : matches(m)) && safePred(o[2], m); }).length;
+        var on = has(act, o[0]);
+        chips += '<button type="button" class="chip' + (on ? ' on' : '') + '" aria-pressed="' + on + '" data-g="' + g.id + '" data-o="' + o[0] + '"' + (!n && !on ? ' disabled' : '') + '>' + esc(o[1]) + ' <span class="n">' + n + '</span></button>';
+      });
+      if (chips) html += '<div class="fgroup"><div class="flabel">' + esc(g.label) + (g.mode === 'or' ? '' : ' <span class="muted">(all of)</span>') + '</div><div class="chips">' + chips + '</div></div>';
+    });
+    // publisher
+    var pubs = {}; state.models.forEach(function (m) { var p = m.publisher || 'Unknown'; pubs[p] = pubs[p] || 0; if (matches(m, 'publisher')) pubs[p]++; });
+    var names = Object.keys(pubs).sort(function (a, b) { return a.localeCompare(b); });
+    html += '<div class="frow"><div class="fgroup"><label class="flabel" for="f-publisher">Publisher</label><select id="f-publisher"><option value="">Any publisher</option>' +
+      names.map(function (p) { return '<option value="' + esc(p) + '"' + (p === state.publisher ? ' selected' : '') + (pubs[p] ? '' : ' disabled') + '>' + esc(p) + ' (' + pubs[p] + ')</option>'; }).join('') + '</select></div>';
+    // price
+    if (state.priceIdx < 0) state.priceIdx = PRICE_STEPS.length - 1;
+    var pc = state.models.filter(function (m) { return matches(m); }).length, step = PRICE_STEPS[state.priceIdx];
+    html += '<div class="fgroup"><label class="flabel" for="f-price">Max estimated price <span class="tip" tabindex="0" data-tip="Uses each model’s estimate at its default settings (1024×1024 image or default-length clip). Models priced only by tokens or processing time count as unknown and are hidden when a limit is set.">ⓘ</span></label>' +
+      '<input id="f-price" type="range" min="0" max="' + (PRICE_STEPS.length - 1) + '" step="1" value="' + state.priceIdx + '"><div class="muted small" id="f-price-label">' + (step === Infinity ? 'Any price' : '≤ ' + step + ' pollen per generation') + '</div></div></div>';
+    html += '<div class="factions"><span id="filter-result" class="muted small">' + pc + ' of ' + state.models.length + ' models match</span><button type="button" id="btn-clear-filters" class="btn small ghost"' + (activeFilterCount() || searchText() ? '' : ' disabled') + '>Clear filters</button></div>';
+    body.innerHTML = html;
+    var cnt = activeFilterCount(); $('#filter-count').textContent = cnt ? cnt + ' active · ' + pc + ' match' : pc + ' models';
+    body.querySelectorAll('.chip').forEach(function (b) { b.addEventListener('click', function () { toggleFilter(b.dataset.g, b.dataset.o); }); });
+    $('#f-publisher').addEventListener('change', function (e) { state.publisher = e.target.value; onFiltersChanged(); });
+    $('#f-price').addEventListener('input', function (e) { state.priceIdx = Number(e.target.value); var st = PRICE_STEPS[state.priceIdx]; $('#f-price-label').textContent = st === Infinity ? 'Any price' : '≤ ' + st + ' pollen per generation'; renderModelSelect(); refreshFilterCounts(); });
+    $('#f-price').addEventListener('change', function () { onFiltersChanged(); });
+    $('#btn-clear-filters').addEventListener('click', clearFilters);
+  }
+  function refreshFilterCounts() { var pc = state.models.filter(function (m) { return matches(m); }).length, el = $('#filter-result'); if (el) el.textContent = pc + ' of ' + state.models.length + ' models match'; }
   function renderModelSelect() {
-    var sel = $('#model'), f = ($('#model-filter').value || '').trim().toLowerCase(), cur = state.model && state.model.name;
-    var groups = {};
+    var sel = $('#model'), cur = state.model && state.model.name;
+    var groups = {}, matched = 0;
     state.models.forEach(function (m) {
-      var hay = (m.name + ' ' + (m.title || '') + ' ' + (m.aliases || []).join(' ') + ' ' + (m.publisher || '')).toLowerCase();
-      if (f && hay.indexOf(f) === -1 && m.name !== cur) return;
+      if (!matches(m)) return;
+      matched++;
       (groups[groupOf(m)] = groups[groupOf(m)] || []).push(m);
     });
+    var curOut = cur && state.byId[cur] && !matches(state.byId[cur]);
+    if (curOut && !matched) (groups[groupOf(state.byId[cur])] = groups[groupOf(state.byId[cur])] || []).push(state.byId[cur]); // nothing matches: keep current visible
     sel.innerHTML = '';
     Object.keys(groups).sort().forEach(function (g) {
       var og = document.createElement('optgroup'); og.label = g.split('|')[1];
-      groups[g].sort(function (a, b) { return isClassic(a) ? -1 : isClassic(b) ? 1 : (safeTotal(a) - safeTotal(b)) || String(a.title || a.name).localeCompare(String(b.title || b.name)); })
+      groups[g].sort(function (a, b) { return isClassic(a) ? -1 : isClassic(b) ? 1 : (priceOf(a) - priceOf(b)) || String(a.title || a.name).localeCompare(String(b.title || b.name)); })
         .forEach(function (m) {
           var o = document.createElement('option'), label = '';
           try { label = ' · ' + estimate(m, defaultsFor(m)).text; } catch (err) { label = ''; }
@@ -265,10 +412,14 @@
         });
       sel.appendChild(og);
     });
-    if (cur && state.byId[cur]) sel.value = cur;
-    var shown = sel.querySelectorAll('option').length;
-    if (f) setModelStatus('Filter “' + f + '”: ' + shown + ' of ' + state.models.length + ' models' + (shown <= 1 ? ' · no other matches, clear the filter' : ''), shown <= 1);
-    else if (state.modelSource) setModelStatus((state.modelSource === 'live' ? 'Live list' : 'Saved snapshot (live list unreachable)') + ' · ' + (state.models.length - 1) + ' models', state.modelSource !== 'live');
+    var note = '';
+    if (curOut && matched) {
+      var first = sel.options[0] && sel.options[0].value, oldTitle = state.byId[cur].title || cur;
+      if (first) { selectModel(first); note = ' · switched from ' + oldTitle + ' (it doesn’t match the filters)'; }
+    } else if (cur && state.byId[cur]) sel.value = cur;
+    var total = state.models.length, filtering = activeFilterCount() || searchText();
+    if (filtering) setModelStatus(matched ? 'Showing ' + matched + ' of ' + total + ' models' + note : 'No models match these filters. Clear some filters.', !matched);
+    else if (state.modelSource) setModelStatus((state.modelSource === 'live' ? 'Live list' : 'Saved snapshot (live list unreachable)') + ' · ' + (total - 1) + ' models', state.modelSource !== 'live');
   }
   function safeTotal(m) { try { return estimate(m, {}).total || 0; } catch (e) { return 0; } }
   function defaultsFor(m) {
@@ -337,6 +488,12 @@
       } else if (it.type === 'select') {
         wrap.innerHTML = '<label for="' + id + '">' + esc(fd.label) + ' ' + tip + '</label><select id="' + id + '">' +
           c.options.map(function (o) { return '<option value="' + esc(o[0]) + '"' + (String(val) === o[0] ? ' selected' : '') + '>' + esc(o[1]) + '</option>'; }).join('') + '</select>';
+      } else if (it.type === 'multi') {
+        var chosen = String(val || '').split(',').filter(Boolean);
+        wrap.innerHTML = '<label>' + esc(fd.label) + ' ' + tip + '</label><div class="multi" id="' + id + '">' + c.options.map(function (o) {
+          var req = has(c.required, o[0]);
+          return '<label class="check chipcheck' + (req ? ' req' : '') + '"><input type="checkbox" value="' + o[0] + '"' + (req || has(chosen, o[0]) ? ' checked' : '') + (req ? ' disabled' : '') + '> ' + esc(o[1]) + (req ? ' <span class="muted">(required)</span>' : '') + '</label>';
+        }).join('') + '</div>';
       } else if (it.type === 'seed') {
         wrap.className = 'field full';
         wrap.innerHTML = '<label for="' + id + '">' + esc(fd.label) + ' ' + tip + '</label><div class="seedrow">' +
@@ -355,6 +512,15 @@
       }
       var err = document.createElement('span'); err.className = 'err'; err.id = 'err-' + fd.key; err.hidden = true; wrap.appendChild(err);
       box.appendChild(wrap);
+      if (it.type === 'multi') {
+        wrap.querySelectorAll('input[type=checkbox]:not([disabled])').forEach(function (cb) {
+          cb.addEventListener('change', function () {
+            state.values[fd.key] = Array.prototype.filter.call(wrap.querySelectorAll('input[type=checkbox]:not([disabled])'), function (x) { return x.checked; }).map(function (x) { return x.value; }).join(',');
+            refresh();
+          });
+        });
+        return;
+      }
       var input = wrap.querySelector('input,select,textarea');
       if (it.type === 'seed') {
         wrap.querySelector('#seed-dice').addEventListener('click', function () { input.value = state.values.seed = String(randomSeed()); setLock(true); refresh(); });
@@ -376,14 +542,16 @@
   function validate() {
     var errs = {}, v = state.values, p = $('#prompt').value.trim();
     if (!p) errs.prompt = 'Type a prompt first.';
+    else if (finalPrompt().length > 2000) errs.prompt = 'Prompt plus add-ons is ' + finalPrompt().length + ' characters; keep it under 2,000.';
     activeFields().forEach(function (it) {
       var fd = it.fd, c = it.c, val = v[fd.key];
       if (it.type === 'number' || it.type === 'seed') {
         if (val === '' || val == null) { if (!c.optional) errs[fd.key] = 'Required.'; return; }
         var n = Number(val);
-        if (!isFinite(n) || Math.floor(n) !== n) errs[fd.key] = 'Whole numbers only.';
+        if (!isFinite(n) || (!c.decimal && Math.floor(n) !== n)) errs[fd.key] = c.decimal ? 'Numbers only.' : 'Whole numbers only.';
         else if (n < c.min || n > c.max) errs[fd.key] = 'Must be ' + c.min + '–' + c.max + '.';
-        else if (c.step > 1 && n % c.step) errs[fd.key] = 'Must be a multiple of ' + c.step + '.';
+        else if (c.decimal && Math.abs(n / c.step - Math.round(n / c.step)) > 1e-9) errs[fd.key] = 'Use steps of ' + c.step + '.';
+        else if (!c.decimal && c.step > 1 && n % c.step) errs[fd.key] = 'Must be a multiple of ' + c.step + '.';
       } else if (it.type === 'urls') {
         var us = splitUrls(val);
         if (us.length > c.max) errs[fd.key] = 'At most ' + c.max + ' URL' + (c.max > 1 ? 's' : '') + '.';
@@ -424,7 +592,7 @@
 
   // ------------------------------------------------------------------ request building
   function buildRequest() {
-    var m = state.model, v = state.values, p = $('#prompt').value.trim();
+    var m = state.model, v = state.values, p = finalPrompt();
     var q = [];
     function add(k, val) { if (val !== '' && val != null && val !== false) q.push([k, String(val)]); }
     if (isClassic(m)) {
@@ -450,7 +618,7 @@
       // Multipart POST /v1/images/edits: the documented way to send local files.
       var f = [['model', m.name], ['prompt', p]];
       if (v.width && v.height) f.push(['size', v.width + 'x' + v.height]);
-      q.forEach(function (kv) { if (kv[0] !== 'model' && kv[0] !== 'width' && kv[0] !== 'height' && kv[0] !== 'aspectRatio') f.push(kv); });
+      q.forEach(function (kv) { if (kv[0] !== 'model' && kv[0] !== 'width' && kv[0] !== 'height' && kv[0] !== 'aspectRatio' && kv[0] !== 'reasoning') f.push(kv); });
       f.push(['response_format', 'b64_json']);
       return { edit: true, url: GEN + '/v1/images/edits', fields: f, files: ups, urls: imgs, classic: false, video: false };
     }
@@ -497,7 +665,8 @@
   // ------------------------------------------------------------------ refresh / UI state
   function refresh() {
     if (!state.model) return;
-    var p = $('#prompt').value; $('#prompt-count').textContent = p.length + ' / 2000';
+    var p = $('#prompt').value, fp = finalPrompt(); $('#prompt-count').textContent = (fp.length !== p.trim().length ? fp.length + ' with add-ons' : p.length) + ' / 2000';
+    renderPreview(); renderSizes();
     validate(); var st = showErrors(); updatePrice(); if (state.mode === 'adv') renderApi();
     var m = state.model, btn = $('#btn-gen'), note = '';
     var needsKey = m && !isClassic(m) && !state.key;
@@ -598,7 +767,7 @@
     return new Promise(function (ok, fail) {
       var img = new Image();
       img.onload = function () {
-        state.results.unshift({ url: url, video: false, ext: 'jpg', external: true, meta: 'sana (classic) · seed ' + state.lastSeed + ' · ' + img.naturalWidth + '×' + img.naturalHeight + ' · ' + ((Date.now() - t0) / 1000).toFixed(1) + ' s · free', prompt: $('#prompt').value.trim() });
+        state.results.unshift({ url: url, video: false, ext: 'jpg', external: true, meta: 'sana (classic) · seed ' + state.lastSeed + ' · ' + img.naturalWidth + '×' + img.naturalHeight + ' · ' + ((Date.now() - t0) / 1000).toFixed(1) + ' s · free', prompt: finalPrompt() });
         show(0); showMsg(''); ok();
       };
       img.onerror = function () { fail({ friendly: 'The free Classic API refused this request (it may be rate limited: 1 image every 45 s). Try again shortly or connect a key.' }); };
@@ -622,7 +791,7 @@
     var used = res.headers.get('x-model-used') || (isClassic(m) ? 'sana (classic)' : m.name);
     var dims = res.headers.get('x-image-dimensions');
     var meta = used + ' · seed ' + state.lastSeed + (dims ? ' · ' + dims : '') + ' · ' + (ms / 1000).toFixed(1) + ' s' + (res.headers.get('x-cache') === 'HIT' ? ' · cached' : '') + (cost != null ? ' · billed ≈ ' + fmt(cost) + ' pollen' : isClassic(m) ? ' · free' : '');
-    state.results.unshift({ url: url, video: /video|mp4/.test(type), ext: ext, meta: meta, prompt: $('#prompt').value.trim() });
+    state.results.unshift({ url: url, video: /video|mp4/.test(type), ext: ext, meta: meta, prompt: finalPrompt() });
     show(0); showMsg('');
   }
   function req2cost(res, m) { try { return isClassic(m) ? null : actualCost(res, m); } catch (e) { return null; } }
@@ -696,6 +865,40 @@
     if (/^sk_/.test(e.data.key || '')) { setKey(e.data.key); showMsg('Connected. Your key lives in this tab only.', 'ok'); }
   });
 
+  // ------------------------------------------------------------------ size presets (snapped to the model's documented limits)
+  var SIZE_PRESETS = [['Square', 1024, 1024], ['Portrait 2:3', 1024, 1536], ['Landscape 3:2', 1536, 1024], ['Portrait 4:5', 1024, 1280], ['HD 16:9', 1920, 1080], ['Vertical 9:16', 1080, 1920]];
+  function snapDims(w, h, r) {
+    var s = 1;
+    if (r.maxPx && w * h > r.maxPx) s = Math.sqrt(r.maxPx / (w * h));
+    s = Math.min(s, r.max / w, r.max / h);
+    var m = r.mult > 1 ? r.mult : 8;
+    var W = Math.floor(w * s / m) * m, H = Math.floor(h * s / m) * m;
+    if (W < r.min || H < r.min) { var up = Math.max(r.min / W, r.min / H); W = Math.ceil(W * up / m) * m; H = Math.ceil(H * up / m) * m; }
+    return [W, H];
+  }
+  function renderSizes() {
+    var box = $('#size-box'); if (!box) return;
+    var m = state.model, wf = m && !isVideo(m) && FIELDS[0].applies(m);
+    box.hidden = !wf; if (!wf) return;
+    var r = wf.rules, cw = Number(state.values.width), ch = Number(state.values.height);
+    var html = SIZE_PRESETS.map(function (p) {
+      var d = snapDims(p[1], p[2], r), on = d[0] === cw && d[1] === ch, snapped = d[0] !== p[1] || d[1] !== p[2];
+      return '<button type="button" class="chip' + (on ? ' on' : '') + '" data-w="' + d[0] + '" data-h="' + d[1] + '" title="' + (snapped ? 'Requested ' + p[1] + '×' + p[2] + ', snapped to this model’s limits' : '') + '">' + esc(p[0]) + ' <span class="n">' + d[0] + '×' + d[1] + (snapped ? '*' : '') + '</span></button>';
+    }).join('');
+    if (box.dataset.sig !== html) {
+      box.dataset.sig = html;
+      $('#size-chips').innerHTML = html;
+      box.querySelectorAll('.chip').forEach(function (b) {
+        b.addEventListener('click', function () {
+          state.values.width = b.dataset.w; state.values.height = b.dataset.h;
+          if ($('#f-width')) $('#f-width').value = b.dataset.w; if ($('#f-height')) $('#f-height').value = b.dataset.h;
+          refresh();
+        });
+      });
+    }
+    $('#size-note').textContent = r.mult > 1 || r.maxPx || r.min > 64 ? '* adjusted to this model: ' + dimCfg(r).range.replace(/^Range /, '') : '';
+  }
+
   // ------------------------------------------------------------------ uploads (memory only)
   function mb(n) { return (n / 1048576).toFixed(n < 1048576 ? 2 : 1) + ' MB'; }
   function addFiles(list) {
@@ -752,9 +955,9 @@
     $('#prompt').addEventListener('input', function () { state.touched = true; refresh(); });
     $('#prompt').addEventListener('keydown', function (e) { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !$('#btn-gen').disabled) generate(); });
     $('#model').addEventListener('change', function () { selectModel($('#model').value); });
-    initUploads();
+    initUploads(); renderAddons();
     $('#model-filter').value = '';
-    $('#model-filter').addEventListener('input', renderModelSelect);
+    $('#model-filter').addEventListener('input', onFiltersChanged);
     $('#tab-simple').addEventListener('click', function () { setMode('simple'); });
     $('#tab-adv').addEventListener('click', function () { setMode('adv'); });
     document.querySelectorAll('[data-api]').forEach(function (b) {
@@ -787,5 +990,5 @@
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init); else init();
   // test hook (no secrets exposed)
-  window.__pollenStudio = { estimate: function () { return estimate(state.model, state.values); }, request: function () { var r = buildRequest(); return r.edit ? { edit: true, url: r.url, fields: r.fields, files: r.files.length, urls: r.urls } : r; }, errors: function () { return state.errors; } };
+  window.__pollenStudio = { count: function () { return state.models.filter(function (m) { return matches(m); }).map(function (m) { return m.name; }); }, estimate: function () { return estimate(state.model, state.values); }, request: function () { var r = buildRequest(); return r.edit ? { edit: true, url: r.url, fields: r.fields, files: r.files.length, urls: r.urls } : r; }, errors: function () { return state.errors; } };
 })();

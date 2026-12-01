@@ -20,8 +20,8 @@
   <!-- Optional tip jar (Ko-fi, Buy Me a Coffee...). Leave empty to keep the tip link hidden. -->
   <meta name="tip-url" content="" />
   <link rel="preconnect" href="https://gen.pollinations.ai" crossorigin />
-  <link rel="stylesheet" href="style.css?v=5" />
-  <script defer src="script.js?v=5"></script>
+  <link rel="stylesheet" href="style.css?v=7" />
+  <script defer src="script.js?v=7"></script>
 </head>
 <body>
   <header class="topbar">
@@ -56,8 +56,21 @@
         <div class="row-between"><span id="err-prompt" class="err" hidden></span><span id="prompt-count" class="count">0 / 2000</span></div>
       </div>
 
+      <details class="filters addons" id="addons" open>
+        <summary>Photo add-ons <span id="addon-count" class="muted"></span></summary>
+        <div class="filter-body">
+          <div id="addon-chips"></div>
+          <div class="fgroup"><div class="flabel">Final prompt <span class="tip" tabindex="0" data-tip="Exactly what gets sent: your words, then the add-ons you switched on (highlighted), joined with commas.">ⓘ</span></div>
+            <div id="prompt-preview" class="pp" aria-live="polite"><span class="muted">Your final prompt appears here.</span></div></div>
+        </div>
+      </details>
+
       <div class="field">
         <label for="model">Model <span class="tip" tabindex="0" data-tip="Live list from gen.pollinations.ai/image/models. ‘Free’ needs no key. ‘Quest OK’ models can be paid with free quest pollen. ‘Paid only’ needs purchased pollen.">ⓘ</span></label>
+        <details id="filters" class="filters" open>
+          <summary>Filters <span id="filter-count" class="muted"></span></summary>
+          <div id="filter-body" class="filter-body"><span class="muted small">Loading filters…</span></div>
+        </details>
         <input id="model-filter" type="text" name="pollen-model-filter-x" placeholder="Filter models… (optional)" aria-label="Filter models" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" />
         <select id="model"><optgroup label="Free · no key needed"><option value="__classic__" selected>Classic (free, no key) · Free</option></optgroup></select>
         <div id="model-status" class="model-status" aria-live="polite">Loading the model list…</div>
@@ -74,6 +87,12 @@
         </div>
         <div id="upload-list" class="up-list"></div>
         <span id="err-uploads" class="err" hidden></span>
+      </div>
+
+      <div id="size-box" class="field" hidden>
+        <label>Size <span class="tip" tabindex="0" data-tip="One-tap sizes. Each is snapped to what the selected model accepts (multiples, min/max side, megapixel cap); a * marks an adjusted size. Fine-tune width/height in Advanced.">ⓘ</span></label>
+        <div id="size-chips" class="chips"></div>
+        <div id="size-note" class="muted small"></div>
       </div>
 
       <div id="adv" hidden>
