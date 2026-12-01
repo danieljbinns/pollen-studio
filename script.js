@@ -1,0 +1,634 @@
+/* Pollen Studio: dead-simple image generation for Pollinations.
+ * No localStorage, cookies or IndexedDB. The API key and generated images live in memory only.
+ * Parameter rules come from gen.pollinations.ai/src/schemas/image.ts and shared/registry in
+ * github.com/pollinations/pollinations, plus the live /image/models catalog. */
+(function () {
+  'use strict';
+  var GEN = 'https://gen.pollinations.ai';
+  var ENTER = 'https://enter.pollinations.ai';
+  var CLASSIC = 'https://image.pollinations.ai/prompt/';
+  var CLASSIC_ID = '__classic__';
+  var AUTH_STATE = 'ps_oauth_state'; // only used if the popup is blocked; removed on return
+  var $ = function (s) { return document.querySelector(s); };
+
+  var state = {
+    key: null, models: [], byId: {}, model: null, mode: 'simple', api: 'url',
+    values: {}, errors: {}, busy: null, results: [], current: -1, authState: null
+  };
+
+  // ------------------------------------------------------------------ per-model rules (from docs/registry)
+  var SEED_MODELS = ['black-forest-labs/flux.1-schnell', 'black-forest-labs/flux.1.1-pro', 'tongyi-mai/z-image-turbo',
+    'bytedance/seedream-4.0', 'black-forest-labs/flux.2-klein-4b', 'bytedance/seedance-2.0', CLASSIC_ID];
+  var TRANSPARENT_MODELS = ['openai/gpt-image-1-mini', 'openai/gpt-image-1.5', 'openai/gpt-image-2.5-flare',
+    'openai/gpt-image-2.5-sunburst', 'openai/gpt-image-2.6-flare', 'openai/gpt-image-2.6-sunburst'];
+  var GIF_MODELS = { 'openai/gpt-image-2.6-flare': ['png', 'webp', 'gif'], 'openai/gpt-image-2.6-sunburst': ['png', 'gif'] };
+  var WIDE_RATIOS = ['21:9', '16:9', '4:3', '1:1', '3:4', '9:16'];
+  var SAFE_OPTIONS = [['', 'Off (default)'], ['true', 'Privacy + secrets'], ['nsfw', 'Sexual + violence'],
+    ['privacy,secrets,sexual,violence,shield', 'All filters']];
+
+  function isClassic(m) { return m && m.name === CLASSIC_ID; }
+  function isVideo(m) { return m && m.category === 'video'; }
+  function has(list, x) { return list.indexOf(x) !== -1; }
+
+  function dimRules(m) {
+    var n = m.name, r = { min: 64, max: 4096, mult: 1, maxPx: 0, note: '' };
+    if (n === 'black-forest-labs/flux.1-schnell') { r.max = 8192; r.note = 'FLUX schnell may snap oversized sizes down to its pixel cap.'; }
+    else if (n === 'black-forest-labs/flux.1.1-pro') { r.min = 256; r.max = 1440; r.mult = 32; r.maxPx = 1600000; }
+    else if (n === 'black-forest-labs/flux.2-pro' || n === 'black-forest-labs/flux.2-flex') { r.mult = 16; }
+    else if (/^microsoft\/mai-image/.test(n)) { r.min = 768; r.mult = 16; r.maxPx = 2359296; }
+    else if (n === 'tongyi-mai/z-image-turbo' || n === 'black-forest-labs/flux.2-klein-4b') { r.min = 256; r.maxPx = 2359296; }
+    else if (isClassic(m)) { r.min = 64; r.max = 2048; }
+    return r;
+  }
+  function aspectOptions(m) {
+    var n = m.name;
+    if (n === 'bytedance/seedream-5.0-flash') return ['adaptive', '1:1', '4:3', '3:4', '16:9', '9:16'];
+    if (!isVideo(m)) return null;
+    if (n === 'minimax/minimax-h3') return ['16:9'];
+    if (has(['minimax/minimax-h3-max', 'minimax/minimax-h3-max-turbo', 'black-forest-labs/flux-3-max', 'kwaivgi/kling-v4.0-flash'], n)) return WIDE_RATIOS;
+    if (/seedance-2\.(0|5)/.test(n)) return ['16:9', '9:16', 'adaptive'];
+    return ['16:9', '9:16'];
+  }
+  function maxRefImages(m) {
+    if (isClassic(m) || isVideo(m)) return 0;
+    if (typeof m.max_reference_images === 'number') return m.max_reference_images;
+    return has(m.input_modalities || [], 'image') ? 1 : 0;
+  }
+  function vcaps(m) { return m.video_capabilities || []; }
+
+  // Field catalogue. applies(m) returns false or a config object.
+  var FIELDS = [
+    { key: 'width', label: 'Width (px)', type: 'number', help: function (c) { return 'Output width in pixels. ' + c.range; },
+      applies: function (m) { if (isVideo(m)) return false; var d = dimRules(m); return dimCfg(d); } },
+    { key: 'height', label: 'Height (px)', type: 'number', help: function (c) { return 'Output height in pixels. ' + c.range; },
+      applies: function (m) { if (isVideo(m)) return false; var d = dimRules(m); return dimCfg(d); } },
+    { key: 'resolution', label: 'Resolution', type: 'select', help: function () { return 'Output resolution tier this model advertises. The first one is the default; higher tiers bill at their listed rate.'; },
+      applies: function (m) { return m.resolutions && m.resolutions.length ? { options: m.resolutions.map(function (v) { return [v, v.toUpperCase()]; }), def: m.resolutions[0] } : false; } },
+    { key: 'aspectRatio', label: 'Aspect ratio', type: 'select', help: function (c, m) { return isVideo(m) ? 'Shape of the video. Image-to-video follows the start frame. Default is set by the model (often 16:9).' : 'Overrides width/height for this model. “adaptive” lets the provider choose.'; },
+      applies: function (m) { var o = aspectOptions(m); return o ? { options: [['', 'Model default']].concat(o.map(function (v) { return [v, v]; })), def: '' } : false; } },
+    { key: 'duration', label: 'Duration (s)', type: 'number', help: function (c) { return 'Video length in seconds. ' + c.range + ' Billed per second.'; },
+      applies: function (m) {
+        if (!isVideo(m)) return false;
+        if (m.allowed_durations && m.allowed_durations.length) return { type: 'select', options: m.allowed_durations.map(function (v) { return [String(v), v + ' s']; }), def: String(m.default_duration || m.allowed_durations[0]), range: 'Allowed: ' + m.allowed_durations.join(', ') + ' s.' };
+        var min = m.min_duration || 1, max = m.max_duration || 120;
+        return { min: min, max: max, step: 1, def: String(m.default_duration || min), range: 'Range ' + min + '–' + max + ' s.' };
+      } },
+    { key: 'quality', label: 'Quality', type: 'select', help: function () { return 'Quality level. Higher quality costs more on token-billed models and takes longer.'; },
+      applies: function (m) {
+        if (/^openai\/gpt-image/.test(m.name)) return { options: ['low', 'medium', 'high', 'hd', 'auto'].map(function (v) { return [v, v]; }), def: 'medium' };
+        if (m.name === 'x-ai/grok-imagine-image-2.0') return { options: [['low', 'low'], ['medium', 'medium']], def: 'medium' };
+        return false;
+      } },
+    { key: 'seed', label: 'Seed', type: 'number', help: function () { return 'Same seed + same settings = same image. -1 means random. Range -1 to 2,147,483,647. Leave empty for the default.'; },
+      applies: function (m) { return has(SEED_MODELS, m.name) ? { min: -1, max: 2147483647, step: 1, def: '', optional: true } : false; } },
+    { key: 'image', label: 'Reference image URL(s)', type: 'urls', full: true, help: function (c) { return 'Public http(s) image link(s) to edit or use as a style reference. One per line, up to ' + c.max + '.'; },
+      applies: function (m) { var n = maxRefImages(m); return n > 0 ? { max: n, def: '' } : false; } },
+    { key: 'start_frame', label: 'Start frame URL', type: 'urls', full: true, help: function () { return 'Public http(s) image to use as the first frame (image-to-video). Sent as image[0].'; },
+      applies: function (m) { return isVideo(m) && has(vcaps(m), 'start_frame') ? { max: 1, def: '' } : false; } },
+    { key: 'end_frame', label: 'End frame URL', type: 'urls', full: true, help: function () { return 'Public http(s) image for the last frame. Needs a start frame. Sent as image[1].'; },
+      applies: function (m) { return isVideo(m) && has(vcaps(m), 'end_frame') ? { max: 1, def: '' } : false; } },
+    { key: 'reference_images', label: 'Reference images', type: 'urls', full: true, help: function () { return 'Public http(s) image URLs for visual guidance, separate from start/end frames. One per line.'; },
+      applies: function (m) { return isVideo(m) && has(vcaps(m), 'reference_images') ? { max: 9, def: '' } : false; } },
+    { key: 'reference_videos', label: 'Reference videos', type: 'urls', full: true, help: function (c) { return 'Public http(s) video URLs for motion or style guidance. Up to ' + c.max + '.'; },
+      applies: function (m) { return isVideo(m) && has(vcaps(m), 'reference_videos') ? { max: m.max_reference_videos || 3, def: '' } : false; } },
+    { key: 'reference_audios', label: 'Reference audio', type: 'urls', full: true, help: function () { return 'Public http(s) audio URLs for audio-driven generation (e.g. lip sync). One per line.'; },
+      applies: function (m) { return isVideo(m) && has(vcaps(m), 'reference_audios') ? { max: 3, def: '' } : false; } },
+    { key: 'audio', label: 'Audio', type: 'select', help: function () { return 'Generate a soundtrack. Some models always add audio; Veo only bills audio when this is On.'; },
+      applies: function (m) { return isVideo(m) && has(vcaps(m), 'audio_output') ? { options: [['', 'Model default'], ['true', 'On'], ['false', 'Off']], def: '' } : false; } },
+    { key: 'output_format', label: 'Output format', type: 'select', help: function () { return 'PNG (default), WebP, or animated GIF. GIF needs frame count and frame duration.'; },
+      applies: function (m) { var o = GIF_MODELS[m.name]; return o ? { options: [['', 'Default']].concat(o.map(function (v) { return [v, v.toUpperCase()]; })), def: '' } : false; } },
+    { key: 'frame_count', label: 'GIF frames', type: 'number', help: function () { return 'Number of GIF frames, 2 to 16. Required for GIF output.'; },
+      applies: function (m) { return GIF_MODELS[m.name] && state.values.output_format === 'gif' ? { min: 2, max: 16, step: 1, def: '4' } : false; } },
+    { key: 'frame_duration_ms', label: 'Frame duration (ms)', type: 'number', help: function () { return 'Milliseconds per GIF frame, 20 to 2000. Total animation must be 10 s or less.'; },
+      applies: function (m) { return GIF_MODELS[m.name] && state.values.output_format === 'gif' ? { min: 20, max: 2000, step: 1, def: '250' } : false; } },
+    { key: 'transparent', label: 'Transparent background', type: 'check', help: function () { return 'Return a PNG with a transparent background. Only GPT Image models support this; GIFs cannot be transparent.'; },
+      applies: function (m) { return has(TRANSPARENT_MODELS, m.name) ? { def: false } : false; } },
+    { key: 'safe', label: 'Safety filter', type: 'select', help: function () { return 'Optional content filters. “Privacy + secrets” blocks personal data; “Sexual + violence” blocks explicit content. Off by default.'; },
+      applies: function (m) { return isClassic(m) ? false : { options: SAFE_OPTIONS, def: '' }; } }
+  ];
+  function dimCfg(d) {
+    var range = 'Range ' + d.min + '–' + d.max + ' px' + (d.mult > 1 ? ', multiple of ' + d.mult : '') +
+      (d.maxPx ? ', max ' + (d.maxPx / 1e6).toFixed(2).replace(/\.?0+$/, '') + ' MP total' : '') + '.' + (d.note ? ' ' + d.note : '');
+    return { min: d.min, max: d.max, step: d.mult, def: '1024', range: range, rules: d };
+  }
+
+  // ------------------------------------------------------------------ pricing
+  function num(x) { var v = parseFloat(x); return isFinite(v) ? v : 0; }
+  function fmt(p) {
+    if (!p) return '0';
+    if (p >= 1) return p.toFixed(2);
+    if (p >= 0.01) return p.toFixed(3).replace(/0+$/, '').replace(/\.$/, '');
+    return Number(p.toPrecision(2)).toString();
+  }
+  function activePricing(m, v) {
+    var base = m.pricing || {};
+    if (!m.pricing_variants || !m.pricing_dimensions) return { pricing: base, label: m.pricing_default_label || '' };
+    var dims = m.pricing_dimensions;
+    function want(dim) {
+      var sel = v[dim.key];
+      if (dim.key === 'resolution' && (!sel || (m.resolutions && sel === m.resolutions[0]))) return String(dim.values[''] || '').toLowerCase();
+      if (dim.key === 'quality' && (!sel || sel === 'medium')) return String(dim.values[''] || sel || '').toLowerCase();
+      return String(sel || dim.values[''] || '').toLowerCase();
+    }
+    for (var i = 0; i < m.pricing_variants.length; i++) {
+      var pv = m.pricing_variants[i], ok = true;
+      for (var j = 0; j < dims.length; j++) {
+        var lbl = String(dims[j].values[pv.name] || '').toLowerCase();
+        if (!lbl || lbl !== want(dims[j])) { ok = false; break; }
+      }
+      if (ok) return { pricing: pv.pricing || base, label: pv.label };
+    }
+    return { pricing: base, label: m.pricing_default_label || '' };
+  }
+  function countUrls(s) { return splitUrls(s).length; }
+  function estimate(m, v) {
+    if (isClassic(m)) return { total: 0, text: 'Free', sub: 'Classic API · no key, shared rate limit', rates: [] };
+    var ap = activePricing(m, v), pr = ap.pricing, units = m.pricing_units || {};
+    var total = 0, exact = true, rates = [], extra = [];
+    var flat = m.flat_rate != null ? m.flat_rate : !num(pr.promptTextTokens);
+    if (isVideo(m)) {
+      var secs = num(v.duration) || m.default_duration || m.min_duration || 5;
+      if (pr.completionVideoSeconds) { total += num(pr.completionVideoSeconds) * secs; rates.push(fmt(num(pr.completionVideoSeconds)) + '/s video'); }
+      if (pr.completionAudioSeconds) { rates.push(fmt(num(pr.completionAudioSeconds)) + '/s audio'); if (v.audio === 'true') total += num(pr.completionAudioSeconds) * secs; else extra.push('audio may add ' + fmt(num(pr.completionAudioSeconds)) + '/s'); }
+      if (pr.completionVideoTokens) { exact = false; rates.push(fmt(num(pr.completionVideoTokens) * 1e6) + '/M video tokens'); }
+      if (pr.promptVideoSeconds) { rates.push(fmt(num(pr.promptVideoSeconds)) + '/s input video'); if (countUrls(v.reference_videos)) exact = false; }
+      if (pr.promptImageTokens) { var refs = countUrls(v.start_frame) + countUrls(v.end_frame) + countUrls(v.reference_images); total += num(pr.promptImageTokens) * refs; rates.push(fmt(num(pr.promptImageTokens)) + '/input image'); }
+      if (pr.promptTextTokens) { total += num(pr.promptTextTokens) * promptTokens(); rates.push(fmt(num(pr.promptTextTokens) * 1e6) + '/M prompt tokens'); }
+      if (!rates.length) exact = false;
+      return finish(m, total, exact, rates, extra, ap.label, secs + ' s clip');
+    }
+    var w = num(v.width) || 1024, h = num(v.height) || 1024;
+    if (m.resolutions && v.resolution && /k$/.test(v.resolution)) { var k = parseInt(v.resolution, 10) || 1; w = h = 1024 * k; }
+    var mp = (w * h) / 1e6, nref = countUrls(v.image);
+    if (pr.completionImageTokens) {
+      var r = num(pr.completionImageTokens), u = units.completionImageTokens;
+      if (u && u.unit === 'megapixel') { var perMp = r * (u.quantity || 1); total += perMp * mp; rates.push(fmt(perMp) + '/MP'); }
+      else if (flat) { total += r; rates.push(fmt(r) + '/image'); }
+      else { total += r * (w * h / 1024); exact = false; rates.push(fmt(r * 1e6) + '/M image tokens'); }
+    }
+    if (pr.promptImageTokens) {
+      var ri = num(pr.promptImageTokens), ui = units.promptImageTokens;
+      if (ui && ui.unit === 'megapixel') { total += ri * (ui.quantity || 1) * nref; rates.push(fmt(ri * (ui.quantity || 1)) + '/MP input'); if (nref) exact = false; }
+      else if (flat) { total += ri * nref; rates.push(fmt(ri) + '/input image'); }
+      else { total += ri * 1024 * nref; if (nref) exact = false; rates.push(fmt(ri * 1e6) + '/M input image tokens'); }
+    }
+    if (pr.promptTextTokens) { total += num(pr.promptTextTokens) * promptTokens(); exact = false; rates.push(fmt(num(pr.promptTextTokens) * 1e6) + '/M prompt tokens'); }
+    if (pr.completionTextTokens) { exact = false; rates.push(fmt(num(pr.completionTextTokens) * 1e6) + '/M output tokens'); extra.push('plus output tokens (varies)'); }
+    (m.pricing_adjustments || []).forEach(function (a) {
+      if (a.unit === 'generation') { total += num(a.price); rates.push('+' + fmt(num(a.price)) + ' ' + (a.label || 'per generation').toLowerCase()); }
+      else if (/second/i.test(a.unit)) { exact = false; rates.push(fmt(num(a.price)) + '/' + a.unit); extra.push('billed by processing time'); }
+    });
+    if (!rates.length) exact = false;
+    return finish(m, total, exact, rates, extra, ap.label, w + '×' + h);
+  }
+  function promptTokens() { return Math.max(1, Math.ceil(($('#prompt').value || '').length / 4)); }
+  function finish(m, total, exact, rates, extra, label, what) {
+    var text = total > 0 ? (exact ? '' : '≈ ') + fmt(total) + ' pollen' : (rates.length ? 'Varies' : 'Not listed');
+    var sub = (exact ? 'per ' : 'rough estimate per ') + what + (label ? ' · ' + label + ' rate' : '') + (total > 0 ? ' · ≈ $' + fmt(total) : '');
+    if (!exact && total > 0 && !isVideo(m)) sub += ' (token estimate ≈ 1 token per 32×32 px)';
+    if (extra.length) sub += ' · ' + extra.join(', ');
+    return { total: total, text: text, sub: sub, rates: rates };
+  }
+
+  // ------------------------------------------------------------------ models
+  function classicModel() {
+    return { name: CLASSIC_ID, title: 'Classic (free, no key)', publisher: 'Pollinations', category: 'image', paid_only: false,
+      description: 'The free legacy endpoint at image.pollinations.ai. No account needed. It currently serves one shared model (Sana) and has a busy-hour rate limit, so expect the odd “try again in 10 s”.',
+      input_modalities: ['text'], output_modalities: ['image'], aliases: ['sana'], health: null };
+  }
+  function loadModels() {
+    var ctrl = new AbortController(), t = setTimeout(function () { ctrl.abort(); }, 15000);
+    return fetch(GEN + '/image/models', { signal: ctrl.signal })
+      .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+      .then(function (list) { return Array.isArray(list) ? list : (list && list.data) || []; })
+      .catch(function () { showMsg('Could not load the live model list. Only the free Classic model is available right now.', 'error'); return []; })
+      .then(function (list) {
+        clearTimeout(t);
+        list = list.filter(function (m) { return m && m.name && (m.category === 'image' || m.category === 'video') && (!m.health || m.health.status !== 'down'); });
+        state.models = [classicModel()].concat(list);
+        state.byId = {}; state.models.forEach(function (m) { state.byId[m.name] = m; });
+        renderModelSelect();
+        selectModel(state.key ? defaultKeyed() : CLASSIC_ID);
+      });
+  }
+  function defaultKeyed() { return state.byId['tongyi-mai/z-image-turbo'] ? 'tongyi-mai/z-image-turbo' : CLASSIC_ID; }
+  function groupOf(m) {
+    if (isClassic(m)) return '0|Free · no key needed';
+    if (isVideo(m)) return '4|Video · paid only';
+    if (m.community) return '3|Community image models';
+    return m.paid_only ? '2|Image · paid pollen only' : '1|Image · quest pollen OK';
+  }
+  function renderModelSelect() {
+    var sel = $('#model'), f = ($('#model-filter').value || '').trim().toLowerCase(), cur = state.model && state.model.name;
+    var groups = {};
+    state.models.forEach(function (m) {
+      var hay = (m.name + ' ' + (m.title || '') + ' ' + (m.aliases || []).join(' ') + ' ' + (m.publisher || '')).toLowerCase();
+      if (f && hay.indexOf(f) === -1 && m.name !== cur) return;
+      (groups[groupOf(m)] = groups[groupOf(m)] || []).push(m);
+    });
+    sel.innerHTML = '';
+    Object.keys(groups).sort().forEach(function (g) {
+      var og = document.createElement('optgroup'); og.label = g.split('|')[1];
+      groups[g].sort(function (a, b) { return isClassic(a) ? -1 : isClassic(b) ? 1 : (estimate(a, {}).total - estimate(b, {}).total) || (a.title || a.name).localeCompare(b.title || b.name); })
+        .forEach(function (m) {
+          var o = document.createElement('option'), e = estimate(m, defaultsFor(m));
+          o.value = m.name; o.textContent = (m.title || m.name) + ' · ' + e.text; og.appendChild(o);
+        });
+      sel.appendChild(og);
+    });
+    if (cur) sel.value = cur;
+  }
+  function defaultsFor(m) {
+    var v = {};
+    FIELDS.forEach(function (fd) { var c = fd.applies(m); if (c && c.def !== undefined && c.def !== '') v[fd.key] = c.def; });
+    return v;
+  }
+  function selectModel(name) {
+    var m = state.byId[name] || state.byId[CLASSIC_ID];
+    var old = state.values; state.model = m; state.values = {};
+    // keep compatible values the user already typed
+    FIELDS.forEach(function (fd) {
+      var c = fd.applies(m); if (!c) return;
+      var keep = old[fd.key];
+      if (keep !== undefined && fd.type === 'select') { var opts = (c.options || []).map(function (o) { return o[0]; }); if (!has(opts, keep)) keep = undefined; }
+      if (keep !== undefined && fd.type === 'urls' && countUrls(keep) > c.max) keep = undefined;
+      state.values[fd.key] = keep !== undefined ? keep : (c.def === undefined ? '' : c.def);
+    });
+    $('#model').value = m.name;
+    renderCard(); renderFields(); refresh();
+  }
+  function renderCard() {
+    var m = state.model, c = $('#model-card'), e = estimate(m, state.values);
+    var b = [];
+    if (isClassic(m)) b.push('<span class="badge free">Free · no key</span>');
+    else if (isVideo(m) || m.paid_only) b.push('<span class="badge paid" title="Quest pollen cannot pay for this model">Paid pollen only</span>');
+    else b.push('<span class="badge quest" title="Free quest pollen can pay for this model">Quest pollen OK</span>');
+    b.push('<span class="badge">' + esc(m.category) + '</span>');
+    if (m.community) b.push('<span class="badge warn">Community</span>');
+    if (m.alpha) b.push('<span class="badge warn">Alpha</span>');
+    if (m.input_modalities) b.push('<span class="badge" title="Inputs → outputs">' + esc(m.input_modalities.join('+')) + ' → ' + esc((m.output_modalities || []).join('+')) + '</span>');
+    if (maxRefImages(m)) b.push('<span class="badge">≤ ' + maxRefImages(m) + ' reference image' + (maxRefImages(m) > 1 ? 's' : '') + '</span>');
+    if (m.health && m.health.status) b.push('<span class="badge' + (m.health.status === 'healthy' ? '' : ' warn') + '" title="' + (m.health.success_rate != null ? Math.round(m.health.success_rate * 10) / 10 + '% success over ' + m.health.requests + ' recent requests' : 'No recent requests') + '">' + esc(m.health.status) + '</span>');
+    if (m.per_user_rpm) b.push('<span class="badge">' + m.per_user_rpm + ' req/min</span>');
+    var aliases = (m.aliases || []).filter(Boolean);
+    c.innerHTML = '<h4>' + esc(m.title || m.name) + ' <span class="muted">' + esc(m.publisher || '') + '</span></h4>' +
+      (isClassic(m) ? '' : '<div class="muted" style="font-size:12px;word-break:break-all">' + esc(m.name) + (aliases.length ? ' · aka ' + esc(aliases.join(', ')) : '') + '</div>') +
+      '<div class="badges">' + b.join('') + '</div>' +
+      (m.description ? '<p class="desc">' + esc(m.description) + '</p>' : '') +
+      '<div class="price"><b id="price-main">' + esc(e.text) + '</b><span class="muted" id="price-sub">' + esc(e.sub) + '</span></div>' +
+      (e.rates.length ? '<div class="rates" id="price-rates">Rates: ' + esc(e.rates.join(' · ')) + ' (1 pollen ≈ $1)</div>' : '');
+  }
+  function updatePrice() {
+    var e = estimate(state.model, state.values), a = $('#price-main'), s = $('#price-sub');
+    if (a) a.textContent = e.text; if (s) s.textContent = e.sub;
+  }
+
+  // ------------------------------------------------------------------ fields
+  function activeFields() {
+    var out = [];
+    FIELDS.forEach(function (fd) { var c = fd.applies(state.model); if (c) out.push({ fd: fd, c: c, type: c.type || fd.type }); });
+    return out;
+  }
+  function renderFields() {
+    var box = $('#fields'); box.innerHTML = '';
+    var list = activeFields();
+    list.forEach(function (it) { if (state.values[it.fd.key] === undefined) state.values[it.fd.key] = it.c.def === undefined ? '' : it.c.def; });
+    if (!list.length) { box.innerHTML = '<p class="muted full">This model takes only a prompt.</p>'; return; }
+    list.forEach(function (it) {
+      var fd = it.fd, c = it.c, id = 'f-' + fd.key, wrap = document.createElement('div');
+      wrap.className = 'field' + (fd.full || it.type === 'check' ? ' full' : '');
+      var tip = '<span class="tip" tabindex="0" data-tip="' + esc(fd.help(c, state.model)) + '">ⓘ</span>';
+      var val = state.values[fd.key];
+      if (it.type === 'check') {
+        wrap.innerHTML = '<label class="check"><input type="checkbox" id="' + id + '"' + (val ? ' checked' : '') + '> ' + esc(fd.label) + ' ' + tip + '</label>';
+      } else if (it.type === 'select') {
+        wrap.innerHTML = '<label for="' + id + '">' + esc(fd.label) + ' ' + tip + '</label><select id="' + id + '">' +
+          c.options.map(function (o) { return '<option value="' + esc(o[0]) + '"' + (String(val) === o[0] ? ' selected' : '') + '>' + esc(o[1]) + '</option>'; }).join('') + '</select>';
+      } else if (it.type === 'urls') {
+        wrap.innerHTML = '<label for="' + id + '">' + esc(fd.label) + ' <span class="muted">(optional' + (c.max > 1 ? ', up to ' + c.max : '') + ')</span> ' + tip + '</label>' +
+          '<textarea id="' + id + '" rows="' + (c.max > 1 ? 2 : 1) + '" placeholder="https://example.com/photo.jpg" spellcheck="false"></textarea>';
+        wrap.querySelector('textarea').value = val || '';
+      } else {
+        wrap.innerHTML = '<label for="' + id + '">' + esc(fd.label) + ' ' + tip + '</label>' +
+          '<input id="' + id + '" type="number" inputmode="numeric" min="' + c.min + '" max="' + c.max + '" step="' + (c.step || 1) + '" placeholder="' + (c.optional ? 'random / default' : c.def) + '">';
+        wrap.querySelector('input').value = val;
+      }
+      var err = document.createElement('span'); err.className = 'err'; err.id = 'err-' + fd.key; err.hidden = true; wrap.appendChild(err);
+      box.appendChild(wrap);
+      var input = wrap.querySelector('input,select,textarea');
+      input.addEventListener(it.type === 'select' || it.type === 'check' ? 'change' : 'input', function () {
+        state.values[fd.key] = it.type === 'check' ? input.checked : input.value;
+        if (fd.key === 'output_format') { renderFields(); }
+        refresh();
+      });
+    });
+  }
+
+  // ------------------------------------------------------------------ validation
+  function splitUrls(s) { return String(s || '').split(/[\n|]+|,(?=\s*https?:\/\/)/).map(function (x) { return x.trim(); }).filter(Boolean); }
+  function validUrl(u) { try { var x = new URL(u); return (x.protocol === 'http:' || x.protocol === 'https:') && !!x.hostname; } catch (e) { return false; } }
+  function validate() {
+    var errs = {}, v = state.values, p = $('#prompt').value.trim();
+    if (!p) errs.prompt = 'Type a prompt first.';
+    activeFields().forEach(function (it) {
+      var fd = it.fd, c = it.c, val = v[fd.key];
+      if (it.type === 'number') {
+        if (val === '' || val == null) { if (!c.optional) errs[fd.key] = 'Required.'; return; }
+        var n = Number(val);
+        if (!isFinite(n) || Math.floor(n) !== n) errs[fd.key] = 'Whole numbers only.';
+        else if (n < c.min || n > c.max) errs[fd.key] = 'Must be ' + c.min + '–' + c.max + '.';
+        else if (c.step > 1 && n % c.step) errs[fd.key] = 'Must be a multiple of ' + c.step + '.';
+      } else if (it.type === 'urls') {
+        var us = splitUrls(val);
+        if (us.length > c.max) errs[fd.key] = 'At most ' + c.max + ' URL' + (c.max > 1 ? 's' : '') + '.';
+        else { var bad = us.filter(function (u) { return !validUrl(u); }); if (bad.length) errs[fd.key] = 'Not a valid http(s) URL: ' + bad[0].slice(0, 60); }
+      } else if (it.type === 'select') {
+        if (!has(c.options.map(function (o) { return o[0]; }), String(val))) errs[fd.key] = 'Pick one of the options.';
+      }
+    });
+    var d = activeFields().filter(function (it) { return it.fd.key === 'width'; })[0];
+    if (d && !errs.width && !errs.height && d.c.rules.maxPx && Number(v.width) * Number(v.height) > d.c.rules.maxPx)
+      errs.height = 'Width × height is over this model’s ' + (d.c.rules.maxPx / 1e6).toFixed(2) + ' MP limit.';
+    if (v.end_frame && !splitUrls(v.start_frame).length && !errs.end_frame) errs.end_frame = 'Add a start frame too.';
+    if (v.output_format === 'gif') {
+      if (v.transparent) errs.transparent = 'GIFs cannot be transparent.';
+      if (!errs.frame_count && !errs.frame_duration_ms && Number(v.frame_count) * Number(v.frame_duration_ms) > 10000) errs.frame_duration_ms = 'Frames × duration must be 10,000 ms or less.';
+    }
+    state.errors = errs;
+    return errs;
+  }
+  function showErrors() {
+    var errs = state.errors, adv = state.mode === 'adv';
+    ['prompt'].concat(FIELDS.map(function (f) { return f.key; })).forEach(function (k) {
+      var el = $('#err-' + k), inp = k === 'prompt' ? $('#prompt') : $('#f-' + k);
+      var show = !!(errs[k] && (k !== 'prompt' || state.touched));
+      if (el) { el.hidden = !show; el.textContent = show ? errs[k] : ''; }
+      if (inp) inp.classList.toggle('invalid', show);
+    });
+    var hidden = Object.keys(errs).filter(function (k) { return k !== 'prompt'; });
+    return { count: Object.keys(errs).length, hiddenAdvErr: !adv && hidden.length };
+  }
+
+  // ------------------------------------------------------------------ request building
+  function buildRequest() {
+    var m = state.model, v = state.values, p = $('#prompt').value.trim();
+    var q = [];
+    function add(k, val) { if (val !== '' && val != null && val !== false) q.push([k, String(val)]); }
+    if (isClassic(m)) {
+      add('width', v.width); add('height', v.height); add('seed', v.seed);
+      return { url: CLASSIC + encodeURIComponent(p) + qs(q), classic: true, video: false };
+    }
+    add('model', m.name);
+    var imgs = [];
+    activeFields().forEach(function (it) {
+      var k = it.fd.key, val = v[k], c = it.c;
+      if (k === 'image' || k === 'start_frame' || k === 'end_frame') { imgs = imgs.concat(splitUrls(val)); return; }
+      if (it.type === 'urls') { if (splitUrls(val).length) add(k, splitUrls(val).join('|')); return; }
+      if (k === 'resolution' && val === c.def) return;           // first advertised = default
+      if (k === 'quality' && val === 'medium') return;           // schema default
+      if (k === 'safe' && !val) return;
+      if (it.type === 'check') { if (val) add(k, 'true'); return; }
+      add(k, val);
+    });
+    if (imgs.length) add('image', imgs.join('|')); // docs: put image= last
+    var path = isVideo(m) ? '/video/' : '/image/';
+    return { url: GEN + path + encodeURIComponent(p) + qs(q), classic: false, video: isVideo(m) };
+  }
+  function qs(q) { return q.length ? '?' + q.map(function (kv) { return encodeURIComponent(kv[0]) + '=' + encodeURIComponent(kv[1]); }).join('&') : ''; }
+  function maskedKey() { return state.key ? 'sk_' + '•'.repeat(8) + state.key.slice(-4) : 'YOUR_API_KEY'; }
+  function renderApi() {
+    var r = buildRequest(), out;
+    var ext = r.video ? 'mp4' : 'jpg';
+    if (state.api === 'url') out = r.url + (r.classic ? '' : '\n\n# Header: Authorization: Bearer ' + maskedKey());
+    else if (state.api === 'curl') out = 'curl -L "' + r.url + '" \\\n' + (r.classic ? '' : '  -H "Authorization: Bearer ' + maskedKey() + '" \\\n') + '  -o output.' + ext;
+    else out = 'const res = await fetch("' + r.url + '"' + (r.classic ? '' : ', {\n  headers: { Authorization: "Bearer ' + maskedKey() + '" }\n}') + ');\nif (!res.ok) throw new Error((await res.json()).error?.message);\nconst blob = await res.blob();\nconst src = URL.createObjectURL(blob);';
+    $('#api-code').textContent = out;
+  }
+
+  // ------------------------------------------------------------------ refresh / UI state
+  function refresh() {
+    if (!state.model) return;
+    var p = $('#prompt').value; $('#prompt-count').textContent = p.length + ' / 2000';
+    validate(); var st = showErrors(); updatePrice(); if (state.mode === 'adv') renderApi();
+    var m = state.model, btn = $('#btn-gen'), note = '';
+    var needsKey = m && !isClassic(m) && !state.key;
+    btn.disabled = !!state.busy || st.count > 0 || !m;
+    btn.textContent = state.busy ? 'Generating…' : needsKey ? 'Connect to generate' : isVideo(m) ? 'Generate video' : 'Generate';
+    if (needsKey) { btn.disabled = !!state.busy || st.count > 0; note = 'This model needs a Pollinations key. Connect Pollen or paste a key, or pick “Classic (free, no key)”.'; }
+    else if (state.errors.prompt && !state.touched) note = 'Type a prompt to start.';
+    else if (st.hiddenAdvErr) note = 'Some settings are invalid. Open Advanced to fix them.';
+    else if (m && (m.paid_only || isVideo(m)) && state.key) note = 'Paid-only model: spends purchased pollen, not quest pollen.';
+    else if (isClassic(m)) note = 'Free and anonymous. Busy at times; the app retries once automatically.';
+    $('#gen-note').textContent = note;
+  }
+  function setMode(mode) {
+    state.mode = mode;
+    $('#tab-simple').classList.toggle('active', mode === 'simple'); $('#tab-simple').setAttribute('aria-selected', mode === 'simple');
+    $('#tab-adv').classList.toggle('active', mode === 'adv'); $('#tab-adv').setAttribute('aria-selected', mode === 'adv');
+    $('#adv').hidden = mode !== 'adv'; $('#api').hidden = mode !== 'adv';
+    refresh();
+  }
+  function showMsg(text, kind) { var el = $('#msg'); el.hidden = !text; el.textContent = text || ''; el.className = 'msg' + (kind ? ' ' + kind : ''); }
+
+  // ------------------------------------------------------------------ generate
+  function friendlyError(status, body, isClassicReq) {
+    var e = (body && body.error) || {}, code = e.code || '', msg = e.message || (typeof body === 'string' ? body : '');
+    if (isClassicReq && status === 402) return 'Free limit reached: the Classic API allows 1 image every 45 seconds per connection. ' + (msg.match(/Retry after \d+s/) ? msg.match(/Retry after \d+s/)[0] + ', or connect' : 'Wait a bit, or connect') + ' a key for unlimited images.';
+    if (isClassicReq && (status === 503 || status === 429)) return 'The free Classic API is busy right now. Wait a few seconds and try again, or connect a key for full access.';
+    if (status === 401) return 'Your key is missing, invalid or expired. Connect Pollen again or paste a fresh key.';
+    if (status === 402) {
+      if (code === 'KEY_BUDGET_EXHAUSTED') return 'This key has used up its budget. Raise its budget at enter.pollinations.ai/keys, or connect again.';
+      if (code === 'QUEST_POLLEN_ONLY') return 'This key can only spend quest pollen, and this model needs paid pollen. Allow paid balance on the key or pick a “Quest pollen OK” model.';
+      if (code === 'QUEST_POLLEN_RESTRICTED') return 'Your quest pollen is locked until a first purchase. Pick a different model or top up.';
+      return 'Not enough pollen for this request. Paid-only models need purchased pollen (quest pollen doesn’t count). Try a “Quest pollen OK” model or top up at enter.pollinations.ai.';
+    }
+    if (status === 403) return 'This key doesn’t have permission for that model. Reconnect and allow it.';
+    if (status === 400) return 'The model rejected these settings: ' + (msg || 'invalid parameters') + '.';
+    if (status === 422) return 'Blocked by the content policy. Try rewording the prompt.';
+    if (status === 429) return 'Too many requests. Wait a moment and try again.' + (msg ? ' (' + msg + ')' : '');
+    if (status >= 500) return 'The provider failed or is busy (' + status + '). It’s safe to try again' + (msg ? ': ' + msg : '.');
+    return 'Something went wrong (' + status + ')' + (msg ? ': ' + msg : '.');
+  }
+  function generate() {
+    var m = state.model;
+    state.touched = true; validate();
+    if (Object.keys(state.errors).length) { refresh(); return; }
+    if (!isClassic(m) && !state.key) { startConnect(); return; }
+    var req = buildRequest(), ctrl = new AbortController(), timeoutMs = req.video ? 600000 : 240000;
+    var timer = setTimeout(function () { ctrl.abort('timeout'); }, timeoutMs);
+    state.busy = ctrl; $('#stage').classList.add('busy'); $('#btn-cancel').hidden = false; showMsg(req.video ? 'Generating video… this can take a few minutes.' : 'Generating…'); refresh();
+    var t0 = Date.now(), tries = 0;
+    function attempt() {
+      tries++;
+      var opts = { signal: ctrl.signal };
+      if (!req.classic) opts.headers = { Authorization: 'Bearer ' + state.key };
+      return fetch(req.url, opts).then(function (res) {
+        if (!res.ok) {
+          return res.text().then(function (t) {
+            var body; try { body = JSON.parse(t); } catch (e) { body = t.slice(0, 200); }
+            if (req.classic && (res.status === 503 || res.status === 429) && tries < 2) {
+              var wait = Math.min(15, parseInt(res.headers.get('retry-after'), 10) || 10);
+              showMsg('Free Classic API is busy. Retrying in ' + wait + ' s…');
+              return new Promise(function (ok) { setTimeout(ok, wait * 1000); }).then(attempt);
+            }
+            if (req.classic && res.status === 403) return loadViaImg(req.url, m, t0); // site needs Turnstile for CORS fetch: plain <img> still works
+            throw { friendly: friendlyError(res.status, body, req.classic) };
+          });
+        }
+        return res.blob().then(function (blob) { addResult(blob, res, m, Date.now() - t0); });
+      });
+    }
+    attempt().catch(function (err) {
+      if (err && err.friendly) showMsg(err.friendly, 'error');
+      else if (ctrl.signal.aborted) showMsg(ctrl.signal.reason === 'timeout' ? 'Timed out. The provider took too long; try again or pick a faster model.' : 'Cancelled.', ctrl.signal.reason === 'timeout' ? 'error' : '');
+      else showMsg('Network error: could not reach Pollinations. Check your connection and try again.', 'error');
+    }).then(function () {
+      clearTimeout(timer); state.busy = null; $('#stage').classList.remove('busy'); $('#btn-cancel').hidden = true; refresh();
+    });
+  }
+  function loadViaImg(url, m, t0) {
+    return new Promise(function (ok, fail) {
+      var img = new Image();
+      img.onload = function () {
+        state.results.unshift({ url: url, video: false, ext: 'jpg', external: true, meta: 'sana (classic) · ' + img.naturalWidth + '×' + img.naturalHeight + ' · ' + ((Date.now() - t0) / 1000).toFixed(1) + ' s · free', prompt: $('#prompt').value.trim() });
+        show(0); showMsg(''); ok();
+      };
+      img.onerror = function () { fail({ friendly: 'The free Classic API refused this request (it may be rate limited: 1 image every 45 s). Try again shortly or connect a key.' }); };
+      img.src = url;
+    });
+  }
+  function actualCost(res, m) {
+    if (!m.pricing) return null;
+    var map = { promptTextTokens: 'x-usage-prompt-text-tokens', promptCachedTokens: 'x-usage-prompt-cached-tokens', promptImageTokens: 'x-usage-prompt-image-tokens',
+      completionTextTokens: 'x-usage-completion-text-tokens', completionImageTokens: 'x-usage-completion-image-tokens',
+      completionVideoSeconds: 'x-usage-completion-video-seconds', completionVideoTokens: 'x-usage-completion-video-tokens', completionAudioSeconds: 'x-usage-completion-audio-seconds', promptVideoSeconds: 'x-usage-prompt-video-seconds' };
+    var pr = activePricing(m, state.values).pricing, total = 0, seen = false;
+    Object.keys(map).forEach(function (k) { var h = res.headers.get(map[k]); if (h != null && pr[k]) { total += num(h) * num(pr[k]); seen = true; } });
+    return seen ? total : null;
+  }
+  function addResult(blob, res, m, ms) {
+    var type = blob.type || res.headers.get('content-type') || '';
+    if (/json|text\/html/.test(type)) { showMsg('The server returned no image. Try again.', 'error'); return; }
+    var url = URL.createObjectURL(blob), cost = req2cost(res, m);
+    var ext = /svg/.test(type) ? 'svg' : /png/.test(type) ? 'png' : /webp/.test(type) ? 'webp' : /gif/.test(type) ? 'gif' : /mp4|video/.test(type) ? 'mp4' : 'jpg';
+    var used = res.headers.get('x-model-used') || (isClassic(m) ? 'sana (classic)' : m.name);
+    var dims = res.headers.get('x-image-dimensions');
+    var meta = used + (dims ? ' · ' + dims : '') + ' · ' + (ms / 1000).toFixed(1) + ' s' + (res.headers.get('x-cache') === 'HIT' ? ' · cached' : '') + (cost != null ? ' · billed ≈ ' + fmt(cost) + ' pollen' : isClassic(m) ? ' · free' : '');
+    state.results.unshift({ url: url, video: /video|mp4/.test(type), ext: ext, meta: meta, prompt: $('#prompt').value.trim() });
+    show(0); showMsg('');
+  }
+  function req2cost(res, m) { try { return isClassic(m) ? null : actualCost(res, m); } catch (e) { return null; } }
+  function show(i) {
+    var r = state.results[i]; if (!r) return; state.current = i;
+    var st = $('#stage'); st.classList.remove('empty'); st.innerHTML = '';
+    var el = document.createElement(r.video ? 'video' : 'img');
+    el.src = r.url; if (r.video) { el.controls = true; el.autoplay = true; el.loop = true; el.playsInline = true; } else el.alt = r.prompt;
+    st.appendChild(el);
+    $('#result-bar').hidden = false; $('#result-meta').textContent = r.meta;
+    var dl = $('#btn-dl'); dl.href = r.url;
+    if (r.external) { dl.removeAttribute('download'); dl.target = '_blank'; dl.textContent = 'Open full size'; }
+    else { dl.download = 'pollen-studio-' + Date.now() + '.' + r.ext; dl.removeAttribute('target'); dl.textContent = 'Download'; }
+    var th = $('#thumbs'); th.innerHTML = '';
+    state.results.forEach(function (x, j) {
+      var b = document.createElement('button'); b.type = 'button'; b.title = x.prompt; if (j === i) b.className = 'active';
+      b.innerHTML = x.video ? '<span class="vid">🎬</span>' : '<img alt="">';
+      if (!x.video) b.querySelector('img').src = x.url;
+      b.addEventListener('click', function () { show(j); });
+      th.appendChild(b);
+    });
+  }
+
+  // ------------------------------------------------------------------ auth (memory only)
+  function setKey(k) {
+    state.key = k || null;
+    $('#auth-pill').textContent = k ? 'Key connected' : 'Free mode';
+    $('#auth-pill').classList.toggle('on', !!k);
+    $('#btn-connect').hidden = !!k; $('#btn-paste').hidden = !!k; $('#btn-forget').hidden = !k;
+    if (k && state.model && isClassic(state.model) && state.models.length > 1) selectModel(defaultKeyed());
+    else if (!k && state.model && !isClassic(state.model)) refresh();
+    else refresh();
+  }
+  function randomToken() { var b = crypto.getRandomValues(new Uint8Array(18)), s = ''; for (var i = 0; i < b.length; i++) s += ('0' + b[i].toString(16)).slice(-2); return s; }
+  function authUrl(st) {
+    var p = new URLSearchParams({ redirect_uri: location.origin + location.pathname, state: st, budget: '2', expiry: '1' });
+    return ENTER + '/authorize?' + p.toString();
+  }
+  function startConnect() {
+    var st = randomToken(); state.authState = st;
+    var w = window.open(authUrl(st), 'pollen-auth', 'width=520,height=760');
+    if (!w) { // popup blocked: full redirect; the state survives the trip in sessionStorage and is deleted on return
+      try { sessionStorage.setItem(AUTH_STATE, st); } catch (e) {}
+      location.href = authUrl(st);
+      return;
+    }
+    showMsg('Finish connecting in the Pollinations window…');
+  }
+  function handleReturn() {
+    if (!location.hash || location.hash.length < 2) return false;
+    var h = new URLSearchParams(location.hash.slice(1));
+    if (!h.has('api_key') && !h.has('error')) return false;
+    history.replaceState(null, '', location.pathname + location.search);
+    // In the popup: hand the key to the opener tab and close.
+    if (window.opener && window.opener !== window) {
+      try { window.opener.postMessage({ type: 'pollen-studio-auth', key: h.get('api_key'), error: h.get('error'), state: h.get('state') }, location.origin); } catch (e) {}
+      window.close();
+      return true;
+    }
+    var expected = null; try { expected = sessionStorage.getItem(AUTH_STATE); sessionStorage.removeItem(AUTH_STATE); } catch (e) {}
+    if (h.get('error')) showMsg('Connection cancelled (' + h.get('error') + ').', 'error');
+    else if (expected && h.get('state') !== expected) showMsg('Connection failed a security check. Please try again.', 'error');
+    else if (/^sk_/.test(h.get('api_key') || '')) { setKey(h.get('api_key')); showMsg('Connected. Your key lives in this tab only.', 'ok'); }
+    return false;
+  }
+  window.addEventListener('message', function (e) {
+    if (e.origin !== location.origin || !e.data || e.data.type !== 'pollen-studio-auth') return;
+    if (e.data.error) { showMsg('Connection cancelled (' + e.data.error + ').', 'error'); return; }
+    if (!state.authState || e.data.state !== state.authState) { showMsg('Connection failed a security check. Please try again.', 'error'); return; }
+    state.authState = null;
+    if (/^sk_/.test(e.data.key || '')) { setKey(e.data.key); showMsg('Connected. Your key lives in this tab only.', 'ok'); }
+  });
+
+  // ------------------------------------------------------------------ helpers
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
+
+  // ------------------------------------------------------------------ init
+  function init() {
+    if (handleReturn()) return;
+    $('#prompt').addEventListener('input', function () { state.touched = true; refresh(); });
+    $('#prompt').addEventListener('keydown', function (e) { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !$('#btn-gen').disabled) generate(); });
+    $('#model').addEventListener('change', function () { selectModel($('#model').value); });
+    $('#model-filter').addEventListener('input', renderModelSelect);
+    $('#tab-simple').addEventListener('click', function () { setMode('simple'); });
+    $('#tab-adv').addEventListener('click', function () { setMode('adv'); });
+    document.querySelectorAll('[data-api]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        state.api = b.dataset.api; document.querySelectorAll('[data-api]').forEach(function (x) { x.classList.toggle('active', x === b); }); renderApi();
+      });
+    });
+    $('#btn-copy').addEventListener('click', function () {
+      var t = $('#api-code').textContent;
+      (navigator.clipboard ? navigator.clipboard.writeText(t) : Promise.reject()).then(function () { $('#btn-copy').textContent = 'Copied'; setTimeout(function () { $('#btn-copy').textContent = 'Copy'; }, 1200); }, function () {});
+    });
+    $('#btn-gen').addEventListener('click', generate);
+    $('#btn-cancel').addEventListener('click', function () { if (state.busy) state.busy.abort('user'); });
+    $('#btn-connect').addEventListener('click', startConnect);
+    $('#btn-paste').addEventListener('click', function () { $('#key-form').hidden = false; $('#key-input').focus(); });
+    $('#key-cancel').addEventListener('click', function () { $('#key-form').hidden = true; $('#key-input').value = ''; $('#key-err').hidden = true; });
+    $('#key-form').addEventListener('submit', function (e) {
+      e.preventDefault();
+      var k = $('#key-input').value.trim(), err = $('#key-err');
+      if (/^pk_/.test(k)) { err.textContent = 'That’s a publishable pk_ key. Generation needs a secret sk_ key.'; err.hidden = false; return; }
+      if (!/^sk_[A-Za-z0-9_\-]{8,}$/.test(k)) { err.textContent = 'Keys look like sk_ followed by letters and numbers.'; err.hidden = false; return; }
+      $('#key-input').value = ''; err.hidden = true; $('#key-form').hidden = true; setKey(k);
+    });
+    $('#btn-forget').addEventListener('click', function () { setKey(null); showMsg('Key forgotten.'); });
+    var tip = document.querySelector('meta[name="tip-url"]'), tv = tip && tip.content.trim();
+    if (tv && /^https:\/\//.test(tv)) { $('#tip-link').href = tv; $('#tip-wrap').hidden = false; }
+    window.addEventListener('pagehide', function () { state.results.forEach(function (r) { if (!r.external) URL.revokeObjectURL(r.url); }); state.key = null; });
+    setKey(null);
+    loadModels();
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init); else init();
+  // test hook (no secrets exposed)
+  window.__pollenStudio = { estimate: function () { return estimate(state.model, state.values); }, request: function () { return buildRequest(); }, errors: function () { return state.errors; } };
+})();

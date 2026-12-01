@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Pollen Studio: dead-simple image generation for Pollinations</title>
+  <meta name="description" content="Pick a model, see the price, type a prompt, generate. Only the fields each model accepts, validated as you type, with the exact API call. Nothing stored." />
+  <meta name="theme-color" content="#0d0f14" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22%3E%3Ctext y=%2226%22 font-size=%2226%22%3E%F0%9F%8C%BC%3C/text%3E%3C/svg%3E" />
+  <link rel="canonical" href="https://danieljbinns.github.io/pollen-studio/" />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://danieljbinns.github.io/pollen-studio/" />
+  <meta property="og:title" content="Pollen Studio" />
+  <meta property="og:description" content="Dead-simple image generation for Pollinations. Live models, real prices, validated fields, copyable API calls. Nothing stored." />
+  <meta property="og:image" content="https://danieljbinns.github.io/pollen-studio/og-image.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:image" content="https://danieljbinns.github.io/pollen-studio/og-image.png" />
+  <!-- Optional tip jar (Ko-fi, Buy Me a Coffee...). Leave empty to keep the tip link hidden. -->
+  <meta name="tip-url" content="" />
+  <link rel="preconnect" href="https://gen.pollinations.ai" crossorigin />
+  <link rel="stylesheet" href="style.css" />
+  <script defer src="script.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="logo" aria-hidden="true">🌼</span> Pollen Studio</div>
+    <div class="auth">
+      <span id="auth-pill" class="pill">Free mode</span>
+      <button type="button" id="btn-connect" class="btn small">Connect Pollen</button>
+      <button type="button" id="btn-paste" class="btn small ghost">Paste key</button>
+      <button type="button" id="btn-forget" class="btn small ghost" hidden>Forget key</button>
+    </div>
+  </header>
+
+  <form id="key-form" class="keybar" hidden autocomplete="off">
+    <label for="key-input">Your Pollinations secret key</label>
+    <input id="key-input" type="password" placeholder="sk_…" spellcheck="false" autocomplete="off" />
+    <button type="submit" class="btn small">Use key</button>
+    <button type="button" id="key-cancel" class="btn small ghost">Cancel</button>
+    <span class="hint">Kept in this tab's memory only. Closing or reloading the tab forgets it. <a href="https://enter.pollinations.ai/keys" target="_blank" rel="noopener">Get a key</a></span>
+    <span id="key-err" class="err" hidden></span>
+  </form>
+
+  <main id="main" class="layout">
+    <section class="panel controls" aria-label="Settings">
+      <div class="seg" role="tablist" aria-label="Mode">
+        <button type="button" role="tab" id="tab-simple" class="seg-btn active" aria-selected="true">Simple</button>
+        <button type="button" role="tab" id="tab-adv" class="seg-btn" aria-selected="false">Advanced · API</button>
+      </div>
+
+      <div class="field">
+        <label for="prompt">Prompt <span class="tip" tabindex="0" data-tip="Describe what you want to see. Plain words work best: subject, setting, style, lighting. Up to 2,000 characters.">ⓘ</span></label>
+        <textarea id="prompt" rows="3" maxlength="2000" placeholder="A cozy cabin in a snowy pine forest at dusk, warm light in the windows"></textarea>
+        <div class="row-between"><span id="err-prompt" class="err" hidden></span><span id="prompt-count" class="count">0 / 2000</span></div>
+      </div>
+
+      <div class="field">
+        <label for="model">Model <span class="tip" tabindex="0" data-tip="Live list from gen.pollinations.ai/image/models. ‘Free’ needs no key. ‘Quest OK’ models can be paid with free quest pollen. ‘Paid only’ needs purchased pollen.">ⓘ</span></label>
+        <input id="model-filter" type="search" placeholder="Filter models…" aria-label="Filter models" />
+        <select id="model"><option>Loading models…</option></select>
+      </div>
+
+      <div id="model-card" class="card" aria-live="polite"></div>
+
+      <div id="adv" hidden>
+        <h3 class="sub">Parameters <span class="muted">only what this model accepts</span></h3>
+        <div id="fields" class="fields"></div>
+      </div>
+
+      <div class="actions">
+        <button type="button" id="btn-gen" class="btn primary big">Generate</button>
+        <button type="button" id="btn-cancel" class="btn ghost" hidden>Cancel</button>
+      </div>
+      <p id="gen-note" class="note"></p>
+    </section>
+
+    <section class="panel output" aria-label="Result">
+      <div id="stage" class="stage empty">
+        <div class="placeholder">Your image appears here.<br><span class="muted">Nothing is saved: close the tab and it's gone.</span></div>
+      </div>
+      <div id="msg" class="msg" role="status" hidden></div>
+      <div id="result-bar" class="result-bar" hidden>
+        <span id="result-meta" class="muted"></span>
+        <a id="btn-dl" class="btn small" download>Download</a>
+      </div>
+      <div id="thumbs" class="thumbs" aria-label="This session's images"></div>
+
+      <div id="api" class="api" hidden>
+        <div class="api-head">
+          <h3 class="sub">Exact API call <span class="tip" tabindex="0" data-tip="Updates live as you change settings. This is exactly what the Generate button sends. Your key is masked; swap in your own sk_ key to run it elsewhere.">ⓘ</span></h3>
+          <div class="seg mini" role="tablist">
+            <button type="button" class="seg-btn active" data-api="url">URL</button>
+            <button type="button" class="seg-btn" data-api="curl">curl</button>
+            <button type="button" class="seg-btn" data-api="js">JS</button>
+          </div>
+        </div>
+        <pre id="api-code" class="code" tabindex="0"></pre>
+        <button type="button" id="btn-copy" class="btn small ghost">Copy</button>
+      </div>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <p>No cookies, no localStorage, no tracking. Your key and images live in this tab's memory only.</p>
+    <p><a class="credit" href="https://pollinations.ai/?ref=badge" target="_blank" rel="noopener">Built with <b>pollinations.ai</b></a> · <a href="https://github.com/danieljbinns/pollen-studio" target="_blank" rel="noopener">Source</a><span id="tip-wrap" hidden> · <a id="tip-link" href="#" target="_blank" rel="noopener">☕ Tip the maker</a></span></p>
+  </footer>
+</body>
+</html>
