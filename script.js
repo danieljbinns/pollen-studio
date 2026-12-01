@@ -8,6 +8,7 @@
   var ENTER = 'https://enter.pollinations.ai';
   var CLASSIC = 'https://image.pollinations.ai/prompt/';
   var CLASSIC_ID = '__classic__';
+  var VERSION = '3';
   var AUTH_STATE = 'ps_oauth_state'; // only used if the popup is blocked; removed on return
   var $ = function (s) { return document.querySelector(s); };
 
@@ -79,7 +80,7 @@
         if (m.name === 'x-ai/grok-imagine-image-2.0') return { options: [['low', 'low'], ['medium', 'medium']], def: 'medium' };
         return false;
       } },
-    { key: 'seed', label: 'Seed', type: 'number', help: function () { return 'Same seed + same settings = same image. -1 means random. Range -1 to 2,147,483,647. Leave empty for the default.'; },
+    { key: 'seed', label: 'Seed', type: 'seed', help: function () { return 'Every Generate uses a new random seed, so you get a new picture each time. Tick Lock (or type a number) to reuse a seed: same seed + same settings = same image. Range 0 to 2,147,483,647; empty or -1 = random.'; },
       applies: function (m) { return has(SEED_MODELS, m.name) ? { min: -1, max: 2147483647, step: 1, def: '', optional: true } : false; } },
     { key: 'image', label: 'Reference image URL(s)', type: 'urls', full: true, help: function (c) { return 'Public http(s) image link(s) to edit or use as a style reference. One per line, up to ' + c.max + '.'; },
       applies: function (m) { var n = maxRefImages(m); return n > 0 ? { max: n, def: '' } : false; } },
@@ -196,19 +197,41 @@
       description: 'The free legacy endpoint at image.pollinations.ai. No account needed. It currently serves one shared model (Sana) and has a busy-hour rate limit, so expect the odd “try again in 10 s”.',
       input_modalities: ['text'], output_modalities: ['image'], aliases: ['sana'], health: null };
   }
-  function loadModels() {
-    var ctrl = new AbortController(), t = setTimeout(function () { ctrl.abort(); }, 15000);
-    return fetch(GEN + '/image/models', { signal: ctrl.signal })
+  function fetchJson(url, ms) {
+    var ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    var t = setTimeout(function () { if (ctrl) ctrl.abort(); }, ms);
+    return fetch(url, ctrl ? { signal: ctrl.signal, cache: 'no-store' } : { cache: 'no-store' })
       .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
-      .then(function (list) { return Array.isArray(list) ? list : (list && list.data) || []; })
-      .catch(function () { showMsg('Could not load the live model list. Only the free Classic model is available right now.', 'error'); return []; })
-      .then(function (list) {
-        clearTimeout(t);
-        list = list.filter(function (m) { return m && m.name && (m.category === 'image' || m.category === 'video') && (!m.health || m.health.status !== 'down'); });
-        state.models = [classicModel()].concat(list);
-        state.byId = {}; state.models.forEach(function (m) { state.byId[m.name] = m; });
-        renderModelSelect();
-        selectModel(state.key ? defaultKeyed() : CLASSIC_ID);
+      .then(function (list) { clearTimeout(t); list = Array.isArray(list) ? list : (list && list.data) || []; if (!list.length) throw new Error('empty'); return list; },
+            function (e) { clearTimeout(t); throw e; });
+  }
+  function setModelStatus(text, bad) { var el = $('#model-status'); if (!el) return; el.textContent = text; el.classList.toggle('bad', !!bad); }
+  function applyModels(list, source) {
+    list = list.filter(function (m) { return m && m.name && (m.category === 'image' || m.category === 'video') && (!m.health || m.health.status !== 'down'); });
+    var keep = state.model ? state.model.name : null;
+    state.models = [classicModel()].concat(list);
+    state.byId = {}; state.models.forEach(function (m) { state.byId[m.name] = m; });
+    state.modelSource = source;
+    renderModelSelect();
+    selectModel(keep && state.byId[keep] && !(state.key && keep === CLASSIC_ID) ? keep : (state.key ? defaultKeyed() : CLASSIC_ID));
+    setModelStatus((source === 'live' ? 'Live list' : 'Saved snapshot (live list unreachable)') + ' · ' + list.length + ' models', source !== 'live');
+  }
+  function loadModels() {
+    // Classic works instantly; the full list arrives from the live API, or from the bundled snapshot if that fails or is slow.
+    state.models = [classicModel()]; state.byId = {}; state.byId[CLASSIC_ID] = state.models[0];
+    renderModelSelect(); selectModel(CLASSIC_ID);
+    setModelStatus('Loading the model list…');
+    var done = false;
+    var snap = function () { return fetchJson('models.json?v=' + VERSION, 8000); };
+    var slow = setTimeout(function () { if (!done) snap().then(function (l) { if (!done) { done = 'snapshot'; applyModels(l, 'snapshot'); } }, function () {}); }, 6000);
+    return fetchJson(GEN + '/image/models', 12000)
+      .then(function (l) { clearTimeout(slow); if (done !== 'live') { done = 'live'; applyModels(l, 'live'); } })
+      .catch(function () {
+        clearTimeout(slow);
+        if (done) return;
+        return snap().then(function (l) { done = 'snapshot'; applyModels(l, 'snapshot'); }, function () {
+          setModelStatus('Could not load models. Only the free Classic model is available. Check your connection or ad blocker and reload.', true);
+        });
       });
   }
   function defaultKeyed() { return state.byId['tongyi-mai/z-image-turbo'] ? 'tongyi-mai/z-image-turbo' : CLASSIC_ID; }
@@ -229,15 +252,20 @@
     sel.innerHTML = '';
     Object.keys(groups).sort().forEach(function (g) {
       var og = document.createElement('optgroup'); og.label = g.split('|')[1];
-      groups[g].sort(function (a, b) { return isClassic(a) ? -1 : isClassic(b) ? 1 : (estimate(a, {}).total - estimate(b, {}).total) || (a.title || a.name).localeCompare(b.title || b.name); })
+      groups[g].sort(function (a, b) { return isClassic(a) ? -1 : isClassic(b) ? 1 : (safeTotal(a) - safeTotal(b)) || String(a.title || a.name).localeCompare(String(b.title || b.name)); })
         .forEach(function (m) {
-          var o = document.createElement('option'), e = estimate(m, defaultsFor(m));
-          o.value = m.name; o.textContent = (m.title || m.name) + ' · ' + e.text; og.appendChild(o);
+          var o = document.createElement('option'), label = '';
+          try { label = ' · ' + estimate(m, defaultsFor(m)).text; } catch (err) { label = ''; }
+          o.value = m.name; o.textContent = (m.title || m.name) + label; og.appendChild(o);
         });
       sel.appendChild(og);
     });
-    if (cur) sel.value = cur;
+    if (cur && state.byId[cur]) sel.value = cur;
+    var shown = sel.querySelectorAll('option').length;
+    if (f) setModelStatus('Filter “' + f + '”: ' + shown + ' of ' + state.models.length + ' models' + (shown <= 1 ? ' · no other matches, clear the filter' : ''), shown <= 1);
+    else if (state.modelSource) setModelStatus((state.modelSource === 'live' ? 'Live list' : 'Saved snapshot (live list unreachable)') + ' · ' + (state.models.length - 1) + ' models', state.modelSource !== 'live');
   }
+  function safeTotal(m) { try { return estimate(m, {}).total || 0; } catch (e) { return 0; } }
   function defaultsFor(m) {
     var v = {};
     FIELDS.forEach(function (fd) { var c = fd.applies(m); if (c && c.def !== undefined && c.def !== '') v[fd.key] = c.def; });
@@ -304,6 +332,13 @@
       } else if (it.type === 'select') {
         wrap.innerHTML = '<label for="' + id + '">' + esc(fd.label) + ' ' + tip + '</label><select id="' + id + '">' +
           c.options.map(function (o) { return '<option value="' + esc(o[0]) + '"' + (String(val) === o[0] ? ' selected' : '') + '>' + esc(o[1]) + '</option>'; }).join('') + '</select>';
+      } else if (it.type === 'seed') {
+        wrap.className = 'field full';
+        wrap.innerHTML = '<label for="' + id + '">' + esc(fd.label) + ' ' + tip + '</label><div class="seedrow">' +
+          '<input id="' + id + '" type="number" inputmode="numeric" min="-1" max="2147483647" step="1" placeholder="random each time">' +
+          '<button type="button" class="btn small ghost" id="seed-dice" title="New random seed" aria-label="New random seed">🎲</button>' +
+          '<label class="check"><input type="checkbox" id="seed-lock"' + (state.seedLocked ? ' checked' : '') + '> Lock</label></div>';
+        wrap.querySelector('input').value = val;
       } else if (it.type === 'urls') {
         wrap.innerHTML = '<label for="' + id + '">' + esc(fd.label) + ' <span class="muted">(optional' + (c.max > 1 ? ', up to ' + c.max : '') + ')</span> ' + tip + '</label>' +
           '<textarea id="' + id + '" rows="' + (c.max > 1 ? 2 : 1) + '" placeholder="https://example.com/photo.jpg" spellcheck="false"></textarea>';
@@ -316,8 +351,13 @@
       var err = document.createElement('span'); err.className = 'err'; err.id = 'err-' + fd.key; err.hidden = true; wrap.appendChild(err);
       box.appendChild(wrap);
       var input = wrap.querySelector('input,select,textarea');
+      if (it.type === 'seed') {
+        wrap.querySelector('#seed-dice').addEventListener('click', function () { input.value = state.values.seed = String(randomSeed()); setLock(true); refresh(); });
+        wrap.querySelector('#seed-lock').addEventListener('change', function (e) { setLock(e.target.checked); if (!e.target.checked && Number(input.value) === -1) input.value = ''; refresh(); });
+      }
       input.addEventListener(it.type === 'select' || it.type === 'check' ? 'change' : 'input', function () {
         state.values[fd.key] = it.type === 'check' ? input.checked : input.value;
+        if (fd.key === 'seed') setLock(input.value !== '' && Number(input.value) !== -1);
         if (fd.key === 'output_format') { renderFields(); }
         refresh();
       });
@@ -332,7 +372,7 @@
     if (!p) errs.prompt = 'Type a prompt first.';
     activeFields().forEach(function (it) {
       var fd = it.fd, c = it.c, val = v[fd.key];
-      if (it.type === 'number') {
+      if (it.type === 'number' || it.type === 'seed') {
         if (val === '' || val == null) { if (!c.optional) errs[fd.key] = 'Required.'; return; }
         var n = Number(val);
         if (!isFinite(n) || Math.floor(n) !== n) errs[fd.key] = 'Whole numbers only.';
@@ -375,7 +415,7 @@
     var q = [];
     function add(k, val) { if (val !== '' && val != null && val !== false) q.push([k, String(val)]); }
     if (isClassic(m)) {
-      add('width', v.width); add('height', v.height); add('seed', v.seed);
+      add('width', v.width); add('height', v.height); add('seed', seedFor());
       return { url: CLASSIC + encodeURIComponent(p) + qs(q), classic: true, video: false };
     }
     add('model', m.name);
@@ -387,12 +427,23 @@
       if (k === 'resolution' && val === c.def) return;           // first advertised = default
       if (k === 'quality' && val === 'medium') return;           // schema default
       if (k === 'safe' && !val) return;
+      if (k === 'seed') return;
       if (it.type === 'check') { if (val) add(k, 'true'); return; }
       add(k, val);
     });
+    add('seed', seedFor()); // models without seed support ignore it, but it stops the API returning a cached copy
     if (imgs.length) add('image', imgs.join('|')); // docs: put image= last
     var path = isVideo(m) ? '/video/' : '/image/';
     return { url: GEN + path + encodeURIComponent(p) + qs(q), classic: false, video: isVideo(m) };
+  }
+  function randomSeed() { var a = new Uint32Array(1); crypto.getRandomValues(a); return a[0] % 2147483647; }
+  function setLock(on) { state.seedLocked = !!on; var l = $('#seed-lock'); if (l) l.checked = !!on; }
+  // Seed used by the next request: locked + valid number = reuse it; otherwise the pending random seed.
+  function seedFor() {
+    var v = state.values.seed;
+    if (state.seedLocked && v !== '' && v != null && Number(v) >= 0) return String(Number(v));
+    if (state.nextSeed == null) state.nextSeed = randomSeed();
+    return String(state.nextSeed);
   }
   function qs(q) { return q.length ? '?' + q.map(function (kv) { return encodeURIComponent(kv[0]) + '=' + encodeURIComponent(kv[1]); }).join('&') : ''; }
   function maskedKey() { return state.key ? 'sk_••••••••••••' : 'YOUR_API_KEY'; }
@@ -454,6 +505,10 @@
     state.touched = true; validate();
     if (Object.keys(state.errors).length) { refresh(); return; }
     if (!isClassic(m) && !state.key) { startConnect(); return; }
+    if (!state.seedLocked) state.nextSeed = randomSeed();
+    var seedUsed = seedFor();
+    if (!state.seedLocked && $('#f-seed')) { $('#f-seed').value = ''; $('#f-seed').placeholder = 'random · last ' + seedUsed; state.values.seed = ''; }
+    state.lastSeed = seedUsed;
     var req = buildRequest(), ctrl = new AbortController(), timeoutMs = req.video ? 600000 : 240000;
     var timer = setTimeout(function () { ctrl.abort('timeout'); }, timeoutMs);
     state.busy = ctrl; $('#stage').classList.add('busy'); $('#btn-cancel').hidden = false; showMsg(req.video ? 'Generating video… this can take a few minutes.' : 'Generating…'); refresh();
@@ -483,6 +538,7 @@
       else if (ctrl.signal.aborted) showMsg(ctrl.signal.reason === 'timeout' ? 'Timed out. The provider took too long; try again or pick a faster model.' : 'Cancelled.', ctrl.signal.reason === 'timeout' ? 'error' : '');
       else showMsg('Network error: could not reach Pollinations. Check your connection and try again.', 'error');
     }).then(function () {
+      if (!state.seedLocked) state.nextSeed = randomSeed();
       clearTimeout(timer); state.busy = null; $('#stage').classList.remove('busy'); $('#btn-cancel').hidden = true; refresh();
     });
   }
@@ -490,7 +546,7 @@
     return new Promise(function (ok, fail) {
       var img = new Image();
       img.onload = function () {
-        state.results.unshift({ url: url, video: false, ext: 'jpg', external: true, meta: 'sana (classic) · ' + img.naturalWidth + '×' + img.naturalHeight + ' · ' + ((Date.now() - t0) / 1000).toFixed(1) + ' s · free', prompt: $('#prompt').value.trim() });
+        state.results.unshift({ url: url, video: false, ext: 'jpg', external: true, meta: 'sana (classic) · seed ' + state.lastSeed + ' · ' + img.naturalWidth + '×' + img.naturalHeight + ' · ' + ((Date.now() - t0) / 1000).toFixed(1) + ' s · free', prompt: $('#prompt').value.trim() });
         show(0); showMsg(''); ok();
       };
       img.onerror = function () { fail({ friendly: 'The free Classic API refused this request (it may be rate limited: 1 image every 45 s). Try again shortly or connect a key.' }); };
@@ -513,7 +569,7 @@
     var ext = /svg/.test(type) ? 'svg' : /png/.test(type) ? 'png' : /webp/.test(type) ? 'webp' : /gif/.test(type) ? 'gif' : /mp4|video/.test(type) ? 'mp4' : 'jpg';
     var used = res.headers.get('x-model-used') || (isClassic(m) ? 'sana (classic)' : m.name);
     var dims = res.headers.get('x-image-dimensions');
-    var meta = used + (dims ? ' · ' + dims : '') + ' · ' + (ms / 1000).toFixed(1) + ' s' + (res.headers.get('x-cache') === 'HIT' ? ' · cached' : '') + (cost != null ? ' · billed ≈ ' + fmt(cost) + ' pollen' : isClassic(m) ? ' · free' : '');
+    var meta = used + ' · seed ' + state.lastSeed + (dims ? ' · ' + dims : '') + ' · ' + (ms / 1000).toFixed(1) + ' s' + (res.headers.get('x-cache') === 'HIT' ? ' · cached' : '') + (cost != null ? ' · billed ≈ ' + fmt(cost) + ' pollen' : isClassic(m) ? ' · free' : '');
     state.results.unshift({ url: url, video: /video|mp4/.test(type), ext: ext, meta: meta, prompt: $('#prompt').value.trim() });
     show(0); showMsg('');
   }
@@ -597,6 +653,7 @@
     $('#prompt').addEventListener('input', function () { state.touched = true; refresh(); });
     $('#prompt').addEventListener('keydown', function (e) { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !$('#btn-gen').disabled) generate(); });
     $('#model').addEventListener('change', function () { selectModel($('#model').value); });
+    $('#model-filter').value = '';
     $('#model-filter').addEventListener('input', renderModelSelect);
     $('#tab-simple').addEventListener('click', function () { setMode('simple'); });
     $('#tab-adv').addEventListener('click', function () { setMode('adv'); });

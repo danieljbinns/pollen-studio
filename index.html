@@ -20,8 +20,8 @@
   <!-- Optional tip jar (Ko-fi, Buy Me a Coffee...). Leave empty to keep the tip link hidden. -->
   <meta name="tip-url" content="" />
   <link rel="preconnect" href="https://gen.pollinations.ai" crossorigin />
-  <link rel="stylesheet" href="style.css" />
-  <script defer src="script.js"></script>
+  <link rel="stylesheet" href="style.css?v=3" />
+  <script defer src="script.js?v=3"></script>
 </head>
 <body>
   <header class="topbar">
@@ -58,8 +58,10 @@
 
       <div class="field">
         <label for="model">Model <span class="tip" tabindex="0" data-tip="Live list from gen.pollinations.ai/image/models. ‘Free’ needs no key. ‘Quest OK’ models can be paid with free quest pollen. ‘Paid only’ needs purchased pollen.">ⓘ</span></label>
-        <input id="model-filter" type="search" placeholder="Filter models…" aria-label="Filter models" />
-        <select id="model"><option>Loading models…</option></select>
+        <input id="model-filter" type="text" name="pollen-model-filter-x" placeholder="Filter models… (optional)" aria-label="Filter models" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" />
+        <select id="model"><optgroup label="Free · no key needed"><option value="__classic__" selected>Classic (free, no key) · Free</option></optgroup></select>
+        <div id="model-status" class="model-status" aria-live="polite">Loading the model list…</div>
+        <noscript><p class="err">Pollen Studio needs JavaScript turned on.</p></noscript>
       </div>
 
       <div id="model-card" class="card" aria-live="polite"></div>

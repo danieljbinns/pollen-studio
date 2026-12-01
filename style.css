@@ -84,3 +84,9 @@ input.invalid,select.invalid,textarea.invalid{border-color:var(--bad)}
 #btn-copy{position:absolute;right:8px;bottom:14px}
 .foot{text-align:center;color:var(--muted);font-size:12px;padding:10px 20px 30px}
 .foot p{margin:4px}
+.model-status{font-size:12px;color:var(--muted);margin-top:6px}
+.model-status.bad{color:var(--warn)}
+.seedrow{display:flex;gap:8px;align-items:center}
+.seedrow input[type=number]{flex:1;min-width:0}
+.seedrow .check{margin:0;white-space:nowrap}
+select{min-height:44px}
