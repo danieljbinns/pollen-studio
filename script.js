@@ -8,14 +8,17 @@
   var ENTER = 'https://enter.pollinations.ai';
   var CLASSIC = 'https://image.pollinations.ai/prompt/';
   var CLASSIC_ID = '__classic__';
-  var VERSION = '7';
+  var VERSION = '8';
   var UPLOAD_TYPES = ['image/png', 'image/jpeg', 'image/webp'], UPLOAD_MAX = 10 * 1024 * 1024, UPLOAD_TOTAL = 20 * 1024 * 1024;
   var AUTH_STATE = 'ps_oauth_state'; // only used if the popup is blocked; removed on return
   var $ = function (s) { return document.querySelector(s); };
+  var bus = {};
+  function on(ev, fn) { (bus[ev] = bus[ev] || []).push(fn); }
+  function emit(ev, d) { (bus[ev] || []).forEach(function (fn) { try { fn(d); } catch (e) { if (window.console) console.error(e); } }); }
 
   var state = {
     key: null, models: [], byId: {}, model: null, mode: 'simple', api: 'url',
-    values: {}, errors: {}, uploads: [], addons: [], filters: {}, publisher: '', priceIdx: -1, busy: null, results: [], current: -1, authState: null
+    values: {}, errors: {}, refs: [], addons: [], filters: {}, forceType: 'image', sort: 'price', freeOnly: false, freeQuest: true, publisher: '', priceIdx: -1, busy: null, results: [], current: -1, authState: null
   };
 
   // ------------------------------------------------------------------ per-model rules (from docs/registry)
@@ -154,7 +157,8 @@
   // Uploads go straight into POST /v1/images/edits as multipart files (the API turns them into data URIs);
   // nothing is uploaded to a file host and the File objects only live in this tab's memory.
   function canUpload(m) { return !!m && !isClassic(m) && !isVideo(m) && maxRefImages(m) > 0 && has(m.supported_endpoints || [], '/v1/images/edits'); }
-  function activeUploads() { return canUpload(state.model) ? state.uploads : []; }
+  function selectedRefs() { return state.refs.filter(function (r) { return r.selected; }); }
+  function activeUploads() { return canUpload(state.model) ? selectedRefs() : []; }
   function estimate(m, v) {
     if (isClassic(m)) return { total: 0, text: 'Free', sub: 'Classic API · no key, shared rate limit', rates: [] };
     var ap = activePricing(m, v), pr = ap.pricing, units = m.pricing_units || {};
@@ -187,7 +191,7 @@
       else { total += ri * 1024 * nref; if (nref) exact = false; rates.push(fmt(ri * 1e6) + '/M input image tokens'); }
     }
     if (pr.promptTextTokens) { total += num(pr.promptTextTokens) * promptTokens(); exact = false; rates.push(fmt(num(pr.promptTextTokens) * 1e6) + '/M prompt tokens'); }
-    if (pr.completionTextTokens) { exact = false; rates.push(fmt(num(pr.completionTextTokens) * 1e6) + '/M output tokens'); extra.push('plus output tokens (varies)'); }
+    if (pr.completionTextTokens) { exact = false; rates.push(fmt(num(pr.completionTextTokens) * 1e6) + '/M output tokens'); if (!pr.completionImageTokens) { total += num(pr.completionTextTokens) * 2000; extra.push('assumes ~2K output tokens (SVG/text output varies)'); } else extra.push('plus output tokens (varies)'); }
     (m.pricing_adjustments || []).forEach(function (a) {
       if (a.unit === 'generation') { total += num(a.price); rates.push('+' + fmt(num(a.price)) + ' ' + (a.label || 'per generation').toLowerCase()); }
       else if (/second/i.test(a.unit)) { exact = false; rates.push(fmt(num(a.price)) + '/' + a.unit); extra.push('billed by processing time'); }
@@ -262,9 +266,17 @@
     state.models = [classicModel()].concat(list);
     state.byId = {}; state.models.forEach(function (m) { state.byId[m.name] = m; });
     state.modelSource = source;
-    renderFilters(); renderModelSelect();
+    renderPublishers(); renderFilters(); renderModelSelect();
+    emit('models', state.models);
     selectModel(keep && state.byId[keep] && !(state.key && keep === CLASSIC_ID) ? keep : (state.key ? defaultKeyed() : CLASSIC_ID));
     setModelStatus((source === 'live' ? 'Live list' : 'Saved snapshot (live list unreachable)') + ' · ' + list.length + ' models', source !== 'live');
+  }
+  function renderPublishers() {
+    var sel = $('#pub-select'); if (!sel) return;
+    var counts = {};
+    state.models.forEach(function (m) { if (!isClassic(m) && m.publisher) counts[m.publisher] = (counts[m.publisher] || 0) + 1; });
+    sel.innerHTML = '<option value="">All providers</option>' + Object.keys(counts).sort(function (a, b) { return a.localeCompare(b); }).map(function (p) { return '<option value="' + esc(p) + '">' + esc(p) + ' (' + counts[p] + ')</option>'; }).join('');
+    sel.value = state.publisher || '';
   }
   function loadModels() {
     // Classic works instantly; the full list arrives from the live API, or from the bundled snapshot if that fails or is slow.
@@ -332,7 +344,12 @@
     if (state.priceIdx < 0 || state.priceIdx >= PRICE_STEPS.length - 1) return true;
     var p = priceOf(m); return isClassic(m) || (p > 0 && p <= PRICE_STEPS[state.priceIdx] + 1e-12);
   }
+  function isQuestOk(m) { return !isClassic(m) && !isVideo(m) && !m.paid_only; }
   function matches(m, skip) {
+    if (state.forceType === 'image' && isVideo(m)) return false;
+    if (state.forceType === 'video' && !isVideo(m)) return false;
+    if (state.publisher && (m.publisher || '') !== state.publisher) return false;
+    if (state.freeOnly && !(isClassic(m) || (state.freeQuest && isQuestOk(m)))) return false;
     if (skip !== 'search' && !matchSearch(m, searchText())) return false;
     if (skip !== 'publisher' && state.publisher && (m.publisher || 'Unknown') !== state.publisher) return false;
     if (skip !== 'price' && !matchPrice(m)) return false;
@@ -355,15 +372,18 @@
     if (i === -1) a.push(oid); else a.splice(i, 1);
     onFiltersChanged();
   }
-  function clearFilters() { state.filters = {}; state.publisher = ''; state.priceIdx = PRICE_STEPS.length - 1; $('#model-filter').value = ''; onFiltersChanged(); }
+  function clearFilters() { state.filters = {}; state.publisher = ''; state.freeOnly = false; if ($('#pub-select')) $('#pub-select').value = ''; if ($('#free-only')) { $('#free-only').checked = false; $('#free-quest-wrap').hidden = true; } state.priceIdx = PRICE_STEPS.length - 1; $('#model-filter').value = ''; onFiltersChanged(); }
   function onFiltersChanged() { renderFilters(); renderModelSelect(); }
   function renderFilters() {
     var body = $('#filter-body'); if (!body || state.models.length < 2) return;
     var html = '';
     FILTER_GROUPS.forEach(function (g) {
+      if (g.id === 'type' && state.forceType) return;
+      if (g.id === 'video' && state.forceType === 'image') return;
+      if (g.id === 'feat' && state.forceType === 'video') return;
       var act = state.filters[g.id] || [], chips = '';
       g.opts.forEach(function (o) {
-        var total = state.models.filter(function (m) { return safePred(o[2], m); }).length;
+        var total = state.models.filter(function (m) { return safePred(o[2], m) && (!state.forceType || (state.forceType === 'video') === !!isVideo(m)); }).length;
         if (!total) return; // only offer options some model actually has
         var n = state.models.filter(function (m) { return (g.mode === 'or' ? matches(m, g.id) : matches(m)) && safePred(o[2], m); }).length;
         var on = has(act, o[0]);
@@ -404,7 +424,7 @@
     sel.innerHTML = '';
     Object.keys(groups).sort().forEach(function (g) {
       var og = document.createElement('optgroup'); og.label = g.split('|')[1];
-      groups[g].sort(function (a, b) { return isClassic(a) ? -1 : isClassic(b) ? 1 : (priceOf(a) - priceOf(b)) || String(a.title || a.name).localeCompare(String(b.title || b.name)); })
+      groups[g].sort(sorter())
         .forEach(function (m) {
           var o = document.createElement('option'), label = '';
           try { label = ' · ' + estimate(m, defaultsFor(m)).text; } catch (err) { label = ''; }
@@ -420,6 +440,18 @@
     var total = state.models.length, filtering = activeFilterCount() || searchText();
     if (filtering) setModelStatus(matched ? 'Showing ' + matched + ' of ' + total + ' models' + note : 'No models match these filters. Clear some filters.', !matched);
     else if (state.modelSource) setModelStatus((state.modelSource === 'live' ? 'Live list' : 'Saved snapshot (live list unreachable)') + ' · ' + (total - 1) + ' models', state.modelSource !== 'live');
+  }
+  function healthRank(m) { var h = m.health && m.health.status; return isClassic(m) ? 0 : h === 'healthy' ? 1 : h === 'unknown' || !h ? 2 : 3; }
+  function sorter() {
+    var byName = function (a, b) { return String(a.title || a.name).localeCompare(String(b.title || b.name)); };
+    return function (a, b) {
+      if (isClassic(a)) return -1; if (isClassic(b)) return 1;
+      if (state.sort === 'name') return byName(a, b);
+      if (state.sort === 'newest') return ((b.added_date || 0) - (a.added_date || 0)) || byName(a, b);
+      if (state.sort === 'health') return (healthRank(a) - healthRank(b)) || (((b.health && b.health.success_rate) || 0) - ((a.health && a.health.success_rate) || 0)) || byName(a, b);
+      var pa = priceOf(a) || Infinity, pb = priceOf(b) || Infinity; // unknown prices last
+      return (pa === pb ? 0 : pa < pb ? -1 : 1) || byName(a, b);
+    };
   }
   function safeTotal(m) { try { return estimate(m, {}).total || 0; } catch (e) { return 0; } }
   function defaultsFor(m) {
@@ -563,9 +595,9 @@
     var d = activeFields().filter(function (it) { return it.fd.key === 'width'; })[0];
     if (d && !errs.width && !errs.height && d.c.rules.maxPx && Number(v.width) * Number(v.height) > d.c.rules.maxPx)
       errs.height = 'Width × height is over this model’s ' + (d.c.rules.maxPx / 1e6).toFixed(2) + ' MP limit.';
-    if (canUpload(state.model) && state.uploads.length) {
-      var maxR = maxRefImages(state.model), totalRefs = state.uploads.length + countUrls(v.image), bytes = 0;
-      state.uploads.forEach(function (u) { bytes += u.file.size; });
+    if (canUpload(state.model) && selectedRefs().length) {
+      var maxR = maxRefImages(state.model), totalRefs = selectedRefs().length + countUrls(v.image), bytes = 0;
+      selectedRefs().forEach(function (u) { bytes += u.file.size; });
       if (totalRefs > maxR) errs.uploads = 'This model takes at most ' + maxR + ' reference image' + (maxR > 1 ? 's' : '') + ' (uploads + URLs). Remove ' + (totalRefs - maxR) + '.';
       else if (bytes > UPLOAD_TOTAL) errs.uploads = 'Uploads total ' + mb(bytes) + '; keep it under ' + mb(UPLOAD_TOTAL) + '.';
     }
@@ -640,6 +672,7 @@
   function renderApi() {
     var r = buildRequest(), out;
     var ext = r.video ? 'mp4' : 'jpg';
+    if (state.api === 'py' || state.api === 'agent') { $('#api-code').textContent = codeFor(r, state.api); return; }
     if (r.edit) {
       var shq = function (x) { return "'" + String(x).replace(/'/g, "'\\''") + "'"; };
       var fileNames = r.files.map(function (u, i) { return 'your-image-' + (i + 1) + '.' + (u.file.type.split('/')[1] || 'png').replace('jpeg', 'jpg'); });
@@ -660,6 +693,20 @@
     else if (state.api === 'curl') out = 'curl -L "' + r.url + '" \\\n' + (r.classic ? '' : '  -H "Authorization: Bearer ' + maskedKey() + '" \\\n') + '  -o output.' + ext;
     else out = 'const res = await fetch("' + r.url + '"' + (r.classic ? '' : ', {\n  headers: { Authorization: "Bearer ' + maskedKey() + '" }\n}') + ');\nif (!res.ok) throw new Error((await res.json()).error?.message);\nconst blob = await res.blob();\nconst src = URL.createObjectURL(blob);';
     $('#api-code').textContent = out;
+  }
+
+  function codeFor(r, kind) {
+    var ext = r.video ? 'mp4' : 'jpg';
+    if (kind === 'py') {
+      if (r.classic) return 'import requests\n\nurl = ' + JSON.stringify(r.url) + '\nres = requests.get(url, timeout=300)\nres.raise_for_status()\nopen("output.jpg", "wb").write(res.content)';
+      if (r.edit) return 'import base64, os, requests\n\nres = requests.post(\n    "' + r.url + '",\n    headers={"Authorization": "Bearer " + os.environ["POLLINATIONS_API_KEY"]},\n    data=' + JSON.stringify(r.fields.reduce(function (o, kv) { o[kv[0]] = kv[1]; return o; }, {}), null, 4).replace(/\n/g, '\n    ') + ',\n    files=[' + r.files.map(function (u, i) { return '("image", open("your-image-' + (i + 1) + '.png", "rb"))'; }).join(', ') + '],\n    timeout=300,\n)\nres.raise_for_status()\nitem = res.json()["data"][0]\nopen("output.png", "wb").write(base64.b64decode(item["b64_json"]))';
+      return 'import os, requests\n\nurl = ' + JSON.stringify(r.url) + '\nres = requests.get(url, headers={"Authorization": "Bearer " + os.environ["POLLINATIONS_API_KEY"]}, timeout=600)\nres.raise_for_status()\nopen("output.' + ext + '", "wb").write(res.content)';
+    }
+    // short, copy-paste brief for an AI agent
+    var what = r.video ? 'video' : 'image';
+    if (r.classic) return 'Generate an image for me with the free Pollinations Classic API (no key needed).\nGET ' + r.url + '\nSave the response body (JPEG) as output.jpg. If you get 402/503, wait 45 seconds and retry once.';
+    if (r.edit) return 'Edit my image(s) with the Pollinations API.\nPOST ' + r.url + ' as multipart/form-data\nHeader: Authorization: Bearer $POLLINATIONS_API_KEY (read it from the environment, never print it)\nForm fields: ' + r.fields.map(function (kv) { return kv[0] + '=' + kv[1]; }).join(', ') + '\nAttach my image file(s) as "image" (' + r.files.length + ' file' + (r.files.length > 1 ? 's' : '') + ').\nThe reply is JSON: base64-decode data[0].b64_json and save it as output.png. On 402, tell me I am out of pollen.';
+    return 'Generate an ' + what + ' with the Pollinations API.\nGET ' + r.url + '\nHeader: Authorization: Bearer $POLLINATIONS_API_KEY (read it from the environment, never print it)\nSave the response body as output.' + ext + '. On 402, tell me I am out of pollen; on 5xx, retry once.\nPrices and models: https://gen.pollinations.ai/image/models';
   }
 
   // ------------------------------------------------------------------ refresh / UI state
@@ -707,6 +754,9 @@
     if (status >= 500) return 'The provider failed or is busy (' + status + '). It’s safe to try again' + (msg ? ': ' + msg : '.');
     return 'Something went wrong (' + status + ')' + (msg ? ': ' + msg : '.');
   }
+  function uid(p) { return window.PSStore ? PSStore.uid(p) : (p || '') + Date.now().toString(36) + Math.random().toString(36).slice(2, 10); }
+  function headersObj(h) { var o = {}; try { h.forEach(function (v, k) { o[k] = v; }); } catch (e) {} return o; }
+  function snapshotValues() { var v = {}; Object.keys(state.values).forEach(function (k) { v[k] = state.values[k]; }); return v; }
   function generate() {
     var m = state.model;
     state.touched = true; validate();
@@ -719,6 +769,20 @@
     var timer = setTimeout(function () { ctrl.abort('timeout'); }, timeoutMs);
     state.busy = ctrl; $('#stage').classList.add('busy'); $('#btn-cancel').hidden = false; showMsg(req.video ? 'Generating video… this can take a few minutes.' : 'Generating…'); refresh();
     var t0 = Date.now(), tries = 0;
+    var ctx = { kind: isVideo(m) ? 'video' : 'image', model: m.name, prompt: finalPrompt(), rawPrompt: ($('#prompt').value || '').trim(), addons: state.addons.slice(), values: snapshotValues(), seed: seedUsed, refs: activeUploads().length };
+    emit('prompt', { id: uid('p'), ts: Date.now(), kind: ctx.kind, text: ctx.rawPrompt, addons: ctx.addons, model: ctx.model, values: ctx.values });
+    function reqInfo() {
+      var info = { method: req.edit ? 'POST' : 'GET', url: req.url, headers: req.classic ? {} : { Authorization: 'Bearer ' + maskedKey() } };
+      if (req.edit) { info.headers['Content-Type'] = 'multipart/form-data'; info.body = req.fields.map(function (kv) { return kv[0] + '=' + kv[1]; }).concat(req.files.map(function (u, i) { return 'image=<file ' + (u.name || 'image-' + (i + 1)) + ', ' + mb(u.file.size) + '>'; })).concat(req.urls.map(function (u) { return 'image=' + u; })); }
+      return info;
+    }
+    function log(res, body, extra) {
+      var rec = { id: uid('log'), ts: Date.now(), kind: ctx.kind, model: ctx.model, ms: Date.now() - t0, request: reqInfo(),
+        status: res ? res.status : 0, ok: !!(res && res.ok), responseHeaders: res ? headersObj(res.headers) : {}, responseBody: body };
+      if (extra) Object.keys(extra).forEach(function (k) { rec[k] = extra[k]; });
+      emit('log', rec);
+      return rec;
+    }
     function attempt() {
       tries++;
       var opts = { signal: ctrl.signal };
@@ -726,7 +790,7 @@
       if (req.edit) {
         var form = new FormData();
         req.fields.forEach(function (kv) { form.append(kv[0], kv[1]); });
-        req.files.forEach(function (u) { form.append('image', u.file, u.file.name || 'image'); });
+        req.files.forEach(function (u) { form.append('image', u.file, u.name || 'image.png'); });
         req.urls.forEach(function (u) { form.append('image', u); });
         opts.method = 'POST'; opts.body = form;
       }
@@ -734,40 +798,47 @@
         if (!res.ok) {
           return res.text().then(function (t) {
             var body; try { body = JSON.parse(t); } catch (e) { body = t.slice(0, 200); }
+            var lr = log(res, t.slice(0, 4000), { error: true });
             if (req.classic && (res.status === 503 || res.status === 429) && tries < 2) {
               var wait = Math.min(15, parseInt(res.headers.get('retry-after'), 10) || 10);
               showMsg('Free Classic API is busy. Retrying in ' + wait + ' s…');
               return new Promise(function (ok) { setTimeout(ok, wait * 1000); }).then(attempt);
             }
-            if (req.classic && res.status === 403) return loadViaImg(req.url, m, t0); // site needs Turnstile for CORS fetch: plain <img> still works
-            throw { friendly: friendlyError(res.status, body, req.classic) };
+            if (req.classic && res.status === 403) return loadViaImg(req.url, m, t0, ctx); // site needs Turnstile for CORS fetch: plain <img> still works
+            throw { friendly: friendlyError(res.status, body, req.classic), logId: lr.id };
           });
         }
         if (req.edit) return res.json().then(function (j) {
           var d = j && j.data && j.data[0];
-          if (!d || !(d.b64_json || d.url)) throw { friendly: 'The model returned no image. Try again.' };
-          if (d.url && !d.b64_json) return fetch(d.url).then(function (r2) { return r2.blob(); }).then(function (blob) { addResult(blob, res, m, Date.now() - t0); });
+          var shown = JSON.stringify(j, function (k, v) { return k === 'b64_json' && typeof v === 'string' ? '<base64, ' + v.length + ' chars>' : v; }, 2);
+          if (!d || !(d.b64_json || d.url)) { log(res, shown, { error: true }); throw { friendly: 'The model returned no image. Try again.' }; }
+          if (d.url && !d.b64_json) return fetch(d.url).then(function (r2) { return r2.blob(); }).then(function (blob) { addResult(blob, res, m, Date.now() - t0, ctx, shown); });
           var bin = atob(d.b64_json), arr = new Uint8Array(bin.length);
           for (var i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
-          addResult(new Blob([arr], { type: d.media_type || 'image/png' }), res, m, Date.now() - t0);
+          addResult(new Blob([arr], { type: d.media_type || 'image/png' }), res, m, Date.now() - t0, ctx, shown);
         });
-        return res.blob().then(function (blob) { addResult(blob, res, m, Date.now() - t0); });
+        return res.blob().then(function (blob) { addResult(blob, res, m, Date.now() - t0, ctx, '<' + (blob.type || 'binary') + ', ' + mb(blob.size) + '>'); });
       });
     }
+    ctx.log = log;
     attempt().catch(function (err) {
       if (err && err.friendly) showMsg(err.friendly, 'error');
-      else if (ctrl.signal.aborted) showMsg(ctrl.signal.reason === 'timeout' ? 'Timed out. The provider took too long; try again or pick a faster model.' : 'Cancelled.', ctrl.signal.reason === 'timeout' ? 'error' : '');
-      else showMsg('Network error: could not reach Pollinations. Check your connection and try again.', 'error');
+      else if (ctrl.signal.aborted) { log(null, '', { error: true, note: String(ctrl.signal.reason || 'aborted') }); showMsg(ctrl.signal.reason === 'timeout' ? 'Timed out. The provider took too long; try again or pick a faster model.' : 'Cancelled.', ctrl.signal.reason === 'timeout' ? 'error' : ''); }
+      else { log(null, String(err && err.message || err), { error: true, note: 'network error' }); showMsg('Network error: could not reach Pollinations. Check your connection and try again.', 'error'); }
     }).then(function () {
       if (!state.seedLocked) state.nextSeed = randomSeed();
       clearTimeout(timer); state.busy = null; $('#stage').classList.remove('busy'); $('#btn-cancel').hidden = true; refresh();
     });
   }
-  function loadViaImg(url, m, t0) {
+  function loadViaImg(url, m, t0, ctx) {
     return new Promise(function (ok, fail) {
       var img = new Image();
       img.onload = function () {
-        state.results.unshift({ url: url, video: false, ext: 'jpg', external: true, meta: 'sana (classic) · seed ' + state.lastSeed + ' · ' + img.naturalWidth + '×' + img.naturalHeight + ' · ' + ((Date.now() - t0) / 1000).toFixed(1) + ' s · free', prompt: finalPrompt() });
+        var meta = 'sana (classic) · seed ' + state.lastSeed + ' · ' + img.naturalWidth + '×' + img.naturalHeight + ' · ' + ((Date.now() - t0) / 1000).toFixed(1) + ' s · free';
+        var lr = ctx.log(null, '<loaded via <img>: ' + img.naturalWidth + '×' + img.naturalHeight + '>', { note: 'CORS fetch needed Turnstile; loaded as a plain image', status: 200, ok: true });
+        var item = { id: uid('it'), ts: Date.now(), kind: 'image', external: url, ext: 'jpg', type: 'image/jpeg', model: ctx.model, modelUsed: 'sana', prompt: ctx.prompt, rawPrompt: ctx.rawPrompt, addons: ctx.addons, values: ctx.values, seed: ctx.seed, cost: 0, meta: meta, logId: lr.id, ms: Date.now() - t0 };
+        emit('result', item);
+        state.results.unshift({ id: item.id, url: url, video: false, ext: 'jpg', external: true, meta: meta, prompt: ctx.prompt });
         show(0); showMsg(''); ok();
       };
       img.onerror = function () { fail({ friendly: 'The free Classic API refused this request (it may be rate limited: 1 image every 45 s). Try again shortly or connect a key.' }); };
@@ -783,15 +854,18 @@
     Object.keys(map).forEach(function (k) { var h = res.headers.get(map[k]); if (h != null && pr[k]) { total += num(h) * num(pr[k]); seen = true; } });
     return seen ? total : null;
   }
-  function addResult(blob, res, m, ms) {
+  function addResult(blob, res, m, ms, ctx, bodySummary) {
     var type = blob.type || res.headers.get('content-type') || '';
-    if (/json|text\/html/.test(type)) { showMsg('The server returned no image. Try again.', 'error'); return; }
+    if (/json|text\/html/.test(type)) { if (ctx) ctx.log(res, bodySummary, { error: true }); showMsg('The server returned no image. Try again.', 'error'); return; }
     var url = URL.createObjectURL(blob), cost = req2cost(res, m);
     var ext = /svg/.test(type) ? 'svg' : /png/.test(type) ? 'png' : /webp/.test(type) ? 'webp' : /gif/.test(type) ? 'gif' : /mp4|video/.test(type) ? 'mp4' : 'jpg';
     var used = res.headers.get('x-model-used') || (isClassic(m) ? 'sana (classic)' : m.name);
     var dims = res.headers.get('x-image-dimensions');
     var meta = used + ' · seed ' + state.lastSeed + (dims ? ' · ' + dims : '') + ' · ' + (ms / 1000).toFixed(1) + ' s' + (res.headers.get('x-cache') === 'HIT' ? ' · cached' : '') + (cost != null ? ' · billed ≈ ' + fmt(cost) + ' pollen' : isClassic(m) ? ' · free' : '');
-    state.results.unshift({ url: url, video: /video|mp4/.test(type), ext: ext, meta: meta, prompt: finalPrompt() });
+    var lr = ctx ? ctx.log(res, bodySummary, { cost: cost }) : null;
+    var item = { id: uid('it'), ts: Date.now(), kind: /video|mp4/.test(type) ? 'video' : 'image', blob: blob, type: type, ext: ext, model: m.name, modelUsed: used, prompt: ctx ? ctx.prompt : finalPrompt(), rawPrompt: ctx && ctx.rawPrompt, addons: ctx && ctx.addons, values: ctx && ctx.values, seed: state.lastSeed, cost: isClassic(m) ? 0 : cost, meta: meta, logId: lr && lr.id, ms: ms, dims: dims };
+    emit('result', item);
+    state.results.unshift({ id: item.id, url: url, video: /video|mp4/.test(type), ext: ext, meta: meta, prompt: item.prompt });
     show(0); showMsg('');
   }
   function req2cost(res, m) { try { return isClassic(m) ? null : actualCost(res, m); } catch (e) { return null; } }
@@ -821,6 +895,7 @@
     $('#auth-pill').textContent = k ? 'Key connected' : 'Free mode';
     $('#auth-pill').classList.toggle('on', !!k);
     $('#btn-connect').hidden = !!k; $('#btn-paste').hidden = !!k; $('#btn-forget').hidden = !k;
+    emit('key', !!k);
     if (k && state.model && isClassic(state.model) && state.models.length > 1) selectModel(defaultKeyed());
     else if (!k && state.model && !isClassic(state.model)) refresh();
     else refresh();
@@ -901,34 +976,53 @@
 
   // ------------------------------------------------------------------ uploads (memory only)
   function mb(n) { return (n / 1048576).toFixed(n < 1048576 ? 2 : 1) + ' MB'; }
-  function addFiles(list) {
-    if (!canUpload(state.model)) { showMsg('This model doesn’t take reference images. Pick one marked “≤ N reference images”.', 'error'); return; }
-    var max = maxRefImages(state.model), rejected = [];
+  function refLimit() { return canUpload(state.model) ? Math.max(0, maxRefImages(state.model) - countUrls(state.values.image)) : 0; }
+  function makeRef(blob, name, id, ts, persist) {
+    var r = { id: id || uid('ref'), file: blob, name: name || 'image', url: URL.createObjectURL(blob), ts: ts || Date.now(), selected: false };
+    state.refs.unshift(r);
+    if (persist) emit('ref-added', { id: r.id, ts: r.ts, name: r.name, type: blob.type, blob: blob });
+    return r;
+  }
+  function addFiles(list, opts) {
+    var rejected = [], added = 0;
     Array.prototype.forEach.call(list || [], function (file) {
       if (!file) return;
       if (!has(UPLOAD_TYPES, file.type)) { rejected.push((file.name || 'file') + ': only PNG, JPG or WebP'); return; }
       if (file.size > UPLOAD_MAX) { rejected.push((file.name || 'file') + ': ' + mb(file.size) + ' is over ' + mb(UPLOAD_MAX)); return; }
-      if (state.uploads.length + countUrls(state.values.image) >= max) { rejected.push((file.name || 'file') + ': this model takes at most ' + max); return; }
-      state.uploads.push({ file: file, url: URL.createObjectURL(file) });
+      var r = makeRef(file, file.name || (opts && opts.name) || 'pasted image', null, null, true);
+      if (selectedRefs().length < refLimit()) r.selected = true;
+      added++;
     });
-    showMsg(rejected.length ? 'Skipped ' + rejected.join('; ') + '.' : '', rejected.length ? 'error' : '');
+    var note = added && canUpload(state.model) ? '' : added ? ' Saved to your reference gallery; pick a model that takes reference images to use them.' : '';
+    showMsg(rejected.length ? 'Skipped ' + rejected.join('; ') + '.' + note : note.trim(), rejected.length ? 'error' : '');
     renderUploads(); refresh();
+    return added;
   }
-  function removeUpload(i) { var u = state.uploads.splice(i, 1)[0]; if (u) URL.revokeObjectURL(u.url); renderUploads(); refresh(); }
+  function toggleRef(id) {
+    var r = state.refs.filter(function (x) { return x.id === id; })[0]; if (!r) return;
+    if (!r.selected && selectedRefs().length >= refLimit()) { showMsg('This model takes at most ' + maxRefImages(state.model) + ' reference image' + (maxRefImages(state.model) > 1 ? 's' : '') + '. Unselect one first.', 'error'); return; }
+    r.selected = !r.selected; renderUploads(); refresh();
+  }
+  function deleteRef(id) {
+    state.refs = state.refs.filter(function (x) { if (x.id === id) { URL.revokeObjectURL(x.url); return false; } return true; });
+    emit('ref-removed', id); renderUploads(); refresh();
+  }
   function renderUploads() {
     var box = $('#upload-box'), m = state.model, ok = canUpload(m);
     box.hidden = !ok; if (!ok) return;
-    var max = maxRefImages(m);
-    $('#upload-max').textContent = 'up to ' + max + ' · PNG, JPG, WebP · ' + mb(UPLOAD_MAX) + ' each';
+    var max = maxRefImages(m), sel = selectedRefs().length;
+    $('#upload-max').textContent = sel + ' of ' + max + ' selected · PNG, JPG, WebP · ' + mb(UPLOAD_MAX) + ' each';
     var list = $('#upload-list'); list.innerHTML = '';
-    state.uploads.forEach(function (u, i) {
-      var d = document.createElement('div'); d.className = 'up-item';
-      d.innerHTML = '<img alt=""><span class="up-name"></span><button type="button" class="up-x" aria-label="Remove">×</button>';
-      d.querySelector('img').src = u.url; d.querySelector('.up-name').textContent = (u.file.name || 'pasted image') + ' · ' + mb(u.file.size);
-      d.querySelector('.up-x').addEventListener('click', function () { removeUpload(i); });
+    list.className = 'ref-grid';
+    state.refs.forEach(function (u) {
+      var d = document.createElement('div'); d.className = 'ref' + (u.selected ? ' on' : '');
+      d.innerHTML = '<button type="button" class="ref-pick" aria-pressed="' + u.selected + '" title="' + esc(u.name) + ' · ' + mb(u.file.size) + '"><img alt=""><span class="ref-check">' + (u.selected ? '✓' : '') + '</span></button><button type="button" class="up-x" aria-label="Delete from reference gallery">×</button>';
+      d.querySelector('img').src = u.url;
+      d.querySelector('.ref-pick').addEventListener('click', function () { toggleRef(u.id); });
+      d.querySelector('.up-x').addEventListener('click', function () { deleteRef(u.id); });
       list.appendChild(d);
     });
-    $('#upload-drop').classList.toggle('full', state.uploads.length + countUrls(state.values.image) >= max);
+    $('#upload-drop').classList.toggle('full', false);
   }
   function initUploads() {
     var drop = $('#upload-drop'), input = $('#upload-input');
@@ -958,6 +1052,11 @@
     initUploads(); renderAddons();
     $('#model-filter').value = '';
     $('#model-filter').addEventListener('input', onFiltersChanged);
+    $('#sort-select').addEventListener('change', function () { state.sort = this.value; renderModelSelect(); });
+    $('#pub-select').addEventListener('change', function () { state.publisher = this.value; renderFilters(); renderModelSelect(); });
+    var fo = $('#free-only'), fq = $('#free-quest');
+    var syncFree = function () { state.freeOnly = fo.checked; state.freeQuest = fq.checked; $('#free-quest-wrap').hidden = !fo.checked; renderFilters(); renderModelSelect(); };
+    fo.addEventListener('change', syncFree); fq.addEventListener('change', syncFree);
     $('#tab-simple').addEventListener('click', function () { setMode('simple'); });
     $('#tab-adv').addEventListener('click', function () { setMode('adv'); });
     document.querySelectorAll('[data-api]').forEach(function (b) {
@@ -984,11 +1083,37 @@
     $('#btn-forget').addEventListener('click', function () { setKey(null); showMsg('Key forgotten.'); });
     var tip = document.querySelector('meta[name="tip-url"]'), tv = tip && tip.content.trim();
     if (tv && /^https:\/\//.test(tv)) { $('#tip-link').href = tv; $('#tip-wrap').hidden = false; }
-    window.addEventListener('pagehide', function () { state.results.forEach(function (r) { if (!r.external) URL.revokeObjectURL(r.url); }); state.uploads.forEach(function (u) { URL.revokeObjectURL(u.url); }); state.uploads = []; state.key = null; });
+    window.addEventListener('pagehide', function () { state.results.forEach(function (r) { if (!r.external) URL.revokeObjectURL(r.url); }); state.key = null; });
     setKey(null);
     loadModels();
   }
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init); else init();
+  // ------------------------------------------------------------------ public API for app.js (never exposes the raw key except to same-page code that needs to call the API)
+  window.PS = {
+    on: on, emit: emit, esc: esc, fmt: fmt, mb: mb, GEN: GEN, uid: uid,
+    getKey: function () { return state.key; }, setKey: setKey, maskedKey: maskedKey, connect: startConnect,
+    models: function () { return state.models; }, model: function () { return state.model; }, byId: function (n) { return state.byId[n]; },
+    estimate: function (m, v) { try { return estimate(m, v || defaultsFor(m)); } catch (e) { return { total: 0, text: '—', sub: '', rates: [] }; } },
+    isClassic: isClassic, isVideo: isVideo, isQuestOk: isQuestOk, canUpload: canUpload, maxRefImages: maxRefImages,
+    setForceType: function (t) { state.forceType = t; if (state.models.length) { renderFilters(); renderModelSelect(); } },
+    setSort: function (v) { state.sort = v; renderModelSelect(); },
+    setFreeOnly: function (on, quest) { state.freeOnly = !!on; state.freeQuest = quest !== false; renderFilters(); renderModelSelect(); },
+    selectModel: function (n) { if (state.byId[n]) { var m = state.byId[n]; PS.setForceType(isVideo(m) ? 'video' : 'image'); clearFilters(); selectModel(n); renderModelSelect(); } },
+    restore: function (e) {
+      var m = state.byId[e.model]; if (!m) return false;
+      state.forceType = isVideo(m) ? 'video' : 'image'; clearFilters();
+      state.values = {}; Object.keys(e.values || {}).forEach(function (k) { state.values[k] = e.values[k]; });
+      if (e.seed && e.lockSeed) { state.values.seed = String(e.seed); setLock(true); }
+      selectModel(m.name); renderModelSelect();
+      state.addons = (e.addons || []).filter(function (a) { return !!addonText(a); }); renderAddons();
+      $('#prompt').value = e.text != null ? e.text : (e.rawPrompt || e.prompt || ''); state.touched = true;
+      renderFields(); refresh(); return true;
+    },
+    loadRefs: function (recs) { recs.slice().reverse().forEach(function (r) { if (r.blob && !state.refs.some(function (x) { return x.id === r.id; })) makeRef(r.blob, r.name, r.id, r.ts, false); }); state.refs.sort(function (a, b) { return b.ts - a.ts; }); renderUploads(); },
+    addRefBlob: function (blob, name) { var f; try { f = new File([blob], name || 'image.png', { type: blob.type }); } catch (e) { f = blob; } return addFiles([f]); },
+    clearRefs: function () { state.refs.forEach(function (r) { URL.revokeObjectURL(r.url); }); state.refs = []; renderUploads(); refresh(); },
+    showMsg: showMsg
+  };
   // test hook (no secrets exposed)
   window.__pollenStudio = { count: function () { return state.models.filter(function (m) { return matches(m); }).map(function (m) { return m.name; }); }, estimate: function () { return estimate(state.model, state.values); }, request: function () { var r = buildRequest(); return r.edit ? { edit: true, url: r.url, fields: r.fields, files: r.files.length, urls: r.urls } : r; }, errors: function () { return state.errors; } };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init); else init();
 })();

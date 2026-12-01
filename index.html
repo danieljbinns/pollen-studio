@@ -3,15 +3,15 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <title>Pollen Studio: dead-simple image generation for Pollinations</title>
-  <meta name="description" content="Pick a model, see the price, type a prompt, generate. Only the fields each model accepts, validated as you type, with the exact API call. Nothing stored." />
+  <title>Pollen Studio: simple image, video, text and voice generation for Pollinations</title>
+  <meta name="description" content="Pick a model, see the price, type a prompt, generate. Images, video, text and voice on Pollinations, with a gallery, history, raw request log and copyable code. Everything stays in your browser." />
   <meta name="theme-color" content="#0d0f14" />
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22%3E%3Ctext y=%2226%22 font-size=%2226%22%3E%F0%9F%8C%BC%3C/text%3E%3C/svg%3E" />
   <link rel="canonical" href="https://danieljbinns.github.io/pollen-studio/" />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://danieljbinns.github.io/pollen-studio/" />
   <meta property="og:title" content="Pollen Studio" />
-  <meta property="og:description" content="Dead-simple image generation for Pollinations. Live models, real prices, validated fields, copyable API calls. Nothing stored." />
+  <meta property="og:description" content="Simple image, video, text and voice generation for Pollinations. Live models, real prices, gallery, history, request log, copyable code. Everything stays in your browser." />
   <meta property="og:image" content="https://danieljbinns.github.io/pollen-studio/og-image.png" />
   <meta property="og:image:width" content="1200" />
   <meta property="og:image:height" content="630" />
@@ -20,13 +20,30 @@
   <!-- Optional tip jar (Ko-fi, Buy Me a Coffee...). Leave empty to keep the tip link hidden. -->
   <meta name="tip-url" content="" />
   <link rel="preconnect" href="https://gen.pollinations.ai" crossorigin />
-  <link rel="stylesheet" href="style.css?v=7" />
-  <script defer src="script.js?v=7"></script>
+  <script>/* set theme before paint */(function(){try{var p=JSON.parse(localStorage.getItem('ps.prefs')||'{}');var t=p.theme||(matchMedia('(prefers-color-scheme: light)').matches?'light':'dark');document.documentElement.dataset.theme=t;}catch(e){document.documentElement.dataset.theme='dark';}})();</script>
+  <link rel="stylesheet" href="style.css?v=8" />
+  <script defer src="store.js?v=8"></script>
+  <script defer src="script.js?v=8"></script>
+  <script defer src="app.js?v=8"></script>
 </head>
 <body>
   <header class="topbar">
     <div class="brand"><span class="logo" aria-hidden="true">🌼</span> Pollen Studio</div>
+    <nav class="tabs" id="tabs" aria-label="Sections">
+      <button type="button" data-tab="image" class="on">Image</button>
+      <button type="button" data-tab="video">Video</button>
+      <button type="button" data-tab="text">Text</button>
+      <button type="button" data-tab="voice">Voice</button>
+      <button type="button" data-tab="history">History</button>
+      <button type="button" data-tab="gallery">Gallery</button>
+      <button type="button" data-tab="models">Models</button>
+      <button type="button" data-tab="log">Log</button>
+      <button type="button" data-tab="storage">Storage</button>
+      <button type="button" data-tab="help">Help</button>
+      <button type="button" data-tab="faq">FAQ</button>
+    </nav>
     <div class="auth">
+      <button type="button" id="btn-theme" class="btn small ghost icon" aria-label="Switch dark / light theme" title="Dark / light">◐</button>
       <span id="auth-pill" class="pill">Free mode</span>
       <button type="button" id="btn-connect" class="btn small">Connect Pollen</button>
       <button type="button" id="btn-paste" class="btn small ghost">Paste key</button>
@@ -39,11 +56,13 @@
     <input id="key-input" type="password" placeholder="sk_…" spellcheck="false" autocomplete="off" />
     <button type="submit" class="btn small">Use key</button>
     <button type="button" id="key-cancel" class="btn small ghost">Cancel</button>
-    <span class="hint">Kept in this tab's memory only. Closing or reloading the tab forgets it. <a href="https://enter.pollinations.ai/keys" target="_blank" rel="noopener">Get a key</a></span>
+    <label class="hint check"><input type="checkbox" id="key-save" /> Remember this key on this device</label>
+    <span class="hint" id="key-save-warn" hidden>⚠️ Saving stores your secret key in this browser's localStorage, readable by anything running on this page and by anyone using this device. Use a budget-limited key. You can delete it any time in Storage.</span>
+    <span class="hint">By default the key lives in this tab's memory only and reloading forgets it. <a href="https://enter.pollinations.ai/keys" target="_blank" rel="noopener">Get a key</a></span>
     <span id="key-err" class="err" hidden></span>
   </form>
 
-  <main id="main" class="layout">
+  <main id="main" class="layout view" data-view="studio">
     <section class="panel controls" aria-label="Settings">
       <div class="seg" role="tablist" aria-label="Mode">
         <button type="button" role="tab" id="tab-simple" class="seg-btn active" aria-selected="true">Simple</button>
@@ -71,6 +90,12 @@
           <summary>Filters <span id="filter-count" class="muted"></span></summary>
           <div id="filter-body" class="filter-body"><span class="muted small">Loading filters…</span></div>
         </details>
+        <div class="model-tools">
+          <label class="mini-field">Sort <select id="sort-select" aria-label="Sort models"><option value="price">Price (low first)</option><option value="name">Name</option><option value="newest">Newest</option><option value="health">Health</option></select></label>
+          <label class="mini-field">Provider <select id="pub-select" aria-label="Provider"><option value="">All providers</option></select></label>
+          <label class="check"><input type="checkbox" id="free-only" /> Free only</label>
+          <label class="check" id="free-quest-wrap" hidden title="Quest pollen is the free daily allowance on your account. Off = only models that need no key at all."><input type="checkbox" id="free-quest" checked /> include quest-pollen models</label>
+        </div>
         <input id="model-filter" type="text" name="pollen-model-filter-x" placeholder="Filter models… (optional)" aria-label="Filter models" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" />
         <select id="model"><optgroup label="Free · no key needed"><option value="__classic__" selected>Classic (free, no key) · Free</option></optgroup></select>
         <div id="model-status" class="model-status" aria-live="polite">Loading the model list…</div>
@@ -80,7 +105,7 @@
       <div id="model-card" class="card" aria-live="polite"></div>
 
       <div id="upload-box" class="field" hidden>
-        <label>Reference images <span class="muted" id="upload-max"></span> <span class="tip" tabindex="0" data-tip="Add photos or pictures for this model to edit or use as a style reference: pick files, drag them here, or paste. They are sent only with your Generate request (POST /v1/images/edits) and are kept in this tab's memory, never saved or uploaded to a file host.">ⓘ</span></label>
+        <label>Reference images <span class="muted" id="upload-max"></span> <span class="tip" tabindex="0" data-tip="Your reference gallery. Add images by picking, dragging or pasting, then tap to select the ones to send (up to the model's limit). They go only to Pollinations with your Generate request (POST /v1/images/edits). Saved in this browser if ‘Remember on this device’ is on.">ⓘ</span></label>
         <div id="upload-drop" class="drop" tabindex="0" role="button" aria-label="Add reference images">
           <span class="up-cta">📎 <b>Choose images</b>, drag them here, or paste</span>
           <input id="upload-input" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden />
@@ -109,7 +134,7 @@
 
     <section class="panel output" aria-label="Result">
       <div id="stage" class="stage empty">
-        <div class="placeholder">Your image appears here.<br><span class="muted">Nothing is saved: close the tab and it's gone.</span></div>
+        <div class="placeholder">Your result appears here.<br><span class="muted">Saved to your Gallery in this browser (manage it in Storage).</span></div>
       </div>
       <div id="msg" class="msg" role="status" hidden></div>
       <div id="result-bar" class="result-bar" hidden>
@@ -120,11 +145,13 @@
 
       <div id="api" class="api" hidden>
         <div class="api-head">
-          <h3 class="sub">Exact API call <span class="tip" tabindex="0" data-tip="Updates live as you change settings. This is exactly what the Generate button sends. Your key is masked; swap in your own sk_ key to run it elsewhere.">ⓘ</span></h3>
+          <h3 class="sub">Copy as code <span class="tip" tabindex="0" data-tip="Updates live as you change settings: exactly what Generate sends, as a URL, curl, JavaScript, Python, or a short brief to paste into an AI agent. Your key is masked; the code reads POLLINATIONS_API_KEY from your environment.">ⓘ</span></h3>
           <div class="seg mini" role="tablist">
             <button type="button" class="seg-btn active" data-api="url">URL</button>
             <button type="button" class="seg-btn" data-api="curl">curl</button>
             <button type="button" class="seg-btn" data-api="js">JS</button>
+            <button type="button" class="seg-btn" data-api="py">Python</button>
+            <button type="button" class="seg-btn" data-api="agent">Agent</button>
           </div>
         </div>
         <pre id="api-code" class="code" tabindex="0"></pre>
@@ -133,8 +160,173 @@
     </section>
   </main>
 
+  <section class="view" data-view="text" hidden>
+    <div class="layout">
+      <section class="panel controls" aria-label="Text settings">
+        <h2 class="vh">Text <span class="muted">chat with a language model</span></h2>
+        <div class="model-tools">
+          <label class="mini-field">Sort <select id="tx-sort"><option value="price">Price (low first)</option><option value="name">Name</option><option value="newest">Newest</option><option value="health">Health</option></select></label>
+          <label class="check" title="Quest pollen is the free daily allowance on your account"><input type="checkbox" id="tx-quest" checked /> Quest-pollen models only</label>
+        </div>
+        <input id="tx-filter" type="text" placeholder="Filter models…" autocomplete="off" spellcheck="false" aria-label="Filter text models" />
+        <select id="tx-model" aria-label="Text model"><option>Loading…</option></select>
+        <div id="tx-card" class="card"></div>
+        <details class="filters"><summary>Options</summary><div class="filter-body">
+          <label class="mini-field col">System prompt (optional)<textarea id="tx-system" rows="2" maxlength="4000" placeholder="You are a helpful assistant."></textarea></label>
+          <label class="mini-field col" id="tx-temp-wrap">Temperature <span class="muted" id="tx-temp-v">1.0</span><input type="range" id="tx-temp" min="0" max="2" step="0.1" value="1" /></label>
+          <label class="mini-field col">Max tokens <input type="number" id="tx-max" min="16" max="8192" step="16" value="800" /></label>
+        </div></details>
+      </section>
+      <section class="panel output">
+        <div id="tx-chat" class="chat" aria-live="polite"><div class="placeholder muted">Ask anything. Needs a key; most small models cost well under 0.001 pollen per reply.</div></div>
+        <textarea id="tx-input" rows="3" maxlength="20000" placeholder="Type a message… (Ctrl/⌘+Enter to send)"></textarea>
+        <div class="actions"><button type="button" id="tx-send" class="btn primary">Send</button><button type="button" id="tx-clear" class="btn ghost">New chat</button></div>
+        <p id="tx-note" class="note"></p>
+        <details class="filters"><summary>Copy as code</summary><pre id="tx-code" class="code"></pre></details>
+      </section>
+    </div>
+  </section>
+
+  <section class="view" data-view="voice" hidden>
+    <div class="layout">
+      <section class="panel controls" aria-label="Text to speech">
+        <h2 class="vh">Speech <span class="muted">text to speech</span></h2>
+        <select id="tts-model" aria-label="Speech model"><option>Loading…</option></select>
+        <div id="tts-card" class="card"></div>
+        <div class="row2">
+          <label class="mini-field col" id="tts-voice-wrap">Voice <select id="tts-voice"></select></label>
+          <label class="mini-field col">Format <select id="tts-format"><option>mp3</option><option>wav</option><option>opus</option><option>aac</option><option>flac</option></select></label>
+          <label class="mini-field col" id="tts-dur-wrap" hidden>Duration (s) <input type="number" id="tts-dur" min="1" max="60" value="8" /></label>
+        </div>
+        <label class="mini-field col">Text <textarea id="tts-text" rows="4" maxlength="10000" placeholder="Hello from Pollen Studio!"></textarea></label>
+        <div class="row-between"><span id="tts-est" class="muted small"></span><span id="tts-count" class="count">0 / 10000</span></div>
+        <div class="actions"><button type="button" id="tts-go" class="btn primary">Speak</button></div>
+        <div id="tts-out" class="audio-out"></div>
+        <p id="tts-note" class="note"></p>
+      </section>
+      <section class="panel controls" aria-label="Transcription">
+        <h2 class="vh">Transcribe <span class="muted">speech to text</span></h2>
+        <select id="stt-model" aria-label="Transcription model"><option>Loading…</option></select>
+        <div id="stt-card" class="card"></div>
+        <div id="stt-drop" class="drop" tabindex="0" role="button"><span class="up-cta">🎙️ <b>Choose an audio file</b> (mp3, m4a, wav, webm, mp4 · 25 MB) or use your last speech result</span><input id="stt-input" type="file" accept="audio/*,video/mp4,video/webm" hidden /></div>
+        <div id="stt-file" class="muted small"></div>
+        <div class="row2">
+          <label class="mini-field col">Language (optional) <input type="text" id="stt-lang" maxlength="5" placeholder="en" /></label>
+          <label class="mini-field col">Output <select id="stt-format"><option value="json">text</option><option value="srt">subtitles (srt)</option><option value="verbose_json">detailed JSON</option></select></label>
+        </div>
+        <div class="actions"><button type="button" id="stt-go" class="btn primary">Transcribe</button></div>
+        <pre id="stt-out" class="code" hidden></pre>
+        <p id="stt-note" class="note"></p>
+      </section>
+    </div>
+  </section>
+
+  <section class="view page" data-view="history" hidden>
+    <div class="panel">
+      <div class="page-head"><h2 class="vh">History</h2><input id="hi-search" type="text" placeholder="Search prompts…" aria-label="Search history" /></div>
+      <div class="seg mini"><button type="button" class="seg-btn active" data-hi="gen">Generations</button><button type="button" class="seg-btn" data-hi="prompts">Prompts</button></div>
+      <div id="hi-list" class="list"></div>
+    </div>
+  </section>
+
+  <section class="view page" data-view="gallery" hidden>
+    <div class="panel">
+      <div class="page-head"><h2 class="vh">Gallery</h2>
+        <div class="model-tools">
+          <label class="mini-field">Show <select id="ga-kind"><option value="">Everything</option><option value="image">Images</option><option value="video">Videos</option><option value="audio">Audio</option></select></label>
+          <label class="mini-field">Sort <select id="ga-sort"><option value="new">Newest</option><option value="old">Oldest</option><option value="model">Model</option><option value="cost-hi">Cost (high first)</option><option value="cost-lo">Cost (low first)</option></select></label>
+        </div></div>
+      <div id="ga-grid" class="grid"></div>
+    </div>
+  </section>
+
+  <section class="view page" data-view="models" hidden>
+    <div class="panel">
+      <div class="page-head"><h2 class="vh">Models</h2>
+        <div class="seg mini"><button type="button" class="seg-btn active" data-mc="image">Image</button><button type="button" class="seg-btn" data-mc="video">Video</button><button type="button" class="seg-btn" data-mc="text">Text</button><button type="button" class="seg-btn" data-mc="audio">Voice</button></div></div>
+      <div class="model-tools">
+        <input id="mo-search" type="text" placeholder="Search name, provider, description…" aria-label="Search models" />
+        <label class="mini-field">Sort <select id="mo-sort"><option value="price">Price</option><option value="name">Name</option><option value="newest">Newest</option><option value="health">Health</option></select></label>
+        <label class="mini-field">Provider <select id="mo-pub"><option value="">All</option></select></label>
+        <label class="check"><input type="checkbox" id="mo-free" /> Quest-pollen OK only</label>
+      </div>
+      <p id="mo-status" class="muted small"></p>
+      <div id="mo-list" class="list"></div>
+    </div>
+  </section>
+
+  <section class="view page" data-view="log" hidden>
+    <div class="panel">
+      <div class="page-head"><h2 class="vh">Request log</h2><div><span id="lg-total" class="muted small"></span> <button type="button" id="lg-clear" class="btn small ghost">Clear log</button></div></div>
+      <p class="muted small">Every API call this app makes: the request (key masked), status, response headers and a body summary. Cost comes from the <code>x-usage-*</code> response headers.</p>
+      <div id="lg-list" class="list"></div>
+    </div>
+  </section>
+
+  <section class="view page" data-view="storage" hidden>
+    <div class="panel">
+      <h2 class="vh">Storage <span class="muted">everything stays in this browser</span></h2>
+      <label class="check big"><input type="checkbox" id="st-remember" checked /> Remember my work on this device <span class="muted small">(gallery, reference images, prompts and log in IndexedDB; off = this tab only)</span></label>
+      <div id="st-usage" class="usage"></div>
+      <div class="card" id="st-key"></div>
+      <div class="actions wrap">
+        <button type="button" id="st-export" class="btn">⬇ Export all (JSON)</button>
+        <button type="button" id="st-import" class="btn ghost">⬆ Restore from file</button>
+        <input type="file" id="st-file" accept="application/json,.json" hidden />
+        <button type="button" id="st-clear" class="btn danger">Clear all</button>
+      </div>
+      <p id="st-note" class="note"></p>
+      <p class="muted small">The export is a single JSON file with your images, video and audio embedded. It never includes your key. Restoring merges with what is already here.</p>
+    </div>
+  </section>
+
+  <section class="view page prose" data-view="help" hidden>
+    <div class="panel">
+      <h2 class="vh">Help</h2>
+      <h3>Getting started</h3>
+      <ol>
+        <li><b>Free right away:</b> the Image tab starts on <b>Classic</b>, which needs no key. Type a prompt and press Generate. Classic allows about one image every 45 seconds.</li>
+        <li><b>More models:</b> press <b>Connect Pollen</b> (opens Pollinations, gives this page a key with a 2-pollen budget for 1 day) or <b>Paste key</b>. Models marked <i>Quest pollen OK</i> can be paid with the free daily pollen on your account.</li>
+        <li><b>Pick a model:</b> sort by price, name, newest or health; filter by provider, features, or tick <b>Free only</b>. The card shows the estimated price before you spend anything.</li>
+      </ol>
+      <h3>Tabs</h3>
+      <ul>
+        <li><b>Image / Video:</b> prompt, photo add-ons, size presets, reference images (select from your gallery, up to the model's limit) and, in Advanced, every parameter the model accepts plus copy-as-code.</li>
+        <li><b>Text:</b> a simple chat. The price per million tokens is shown, and the actual cost of each reply.</li>
+        <li><b>Voice:</b> text to speech with real voices, and transcription of an audio file (or your last speech result).</li>
+        <li><b>History:</b> every generation and every prompt. <i>Reuse</i> restores the model, settings and add-ons. You can edit saved prompts.</li>
+        <li><b>Gallery:</b> everything you made, sortable. Open, reuse, download, delete, or send an image to your reference gallery.</li>
+        <li><b>Models:</b> the full live catalog for image, video, text and voice, with descriptions, prices and capabilities.</li>
+        <li><b>Log:</b> the raw request and response of each call, with the cost from the usage headers. Your key is always masked.</li>
+        <li><b>Storage:</b> see what is saved, delete it, export everything to a file, restore it, or wipe it all.</li>
+      </ul>
+      <h3>Keyboard</h3>
+      <p><kbd>Ctrl</kbd>/<kbd>⌘</kbd> + <kbd>Enter</kbd> generates (Image/Video) or sends (Text). Paste an image anywhere on the Image tab to add it as a reference.</p>
+    </div>
+  </section>
+
+  <section class="view page prose" data-view="faq" hidden>
+    <div class="panel">
+      <h2 class="vh">FAQ</h2>
+      <details open><summary>Is it free?</summary><p>Classic image generation is free with no key. Everything else is paid in pollen. New Pollinations accounts get free daily “quest” pollen, which pays for models marked <i>Quest pollen OK</i>. Video and some premium models need purchased pollen.</p></details>
+      <details><summary>Where is my data stored?</summary><p>Only in this browser: images, video, audio, reference images, prompts and the log are in IndexedDB; small preferences (theme, remember setting) in localStorage. Nothing goes to any server except the Pollinations API calls you make. Turn off “Remember my work on this device” in Storage to keep things in this tab only.</p></details>
+      <details><summary>Is my key saved?</summary><p>No, unless you tick “Remember this key on this device” when pasting it. A saved key sits in localStorage, so use a key with a small budget. Remove it any time in Storage or with Forget key.</p></details>
+      <details><summary>Why did the price differ from the estimate?</summary><p>Estimates come from the model's published pricing. Some models bill by tokens or megapixels, and the provider may round. The Log tab shows the real cost from the <code>x-usage-*</code> headers.</p></details>
+      <details><summary>Classic says it's busy.</summary><p>The free endpoint allows roughly one image per 45 seconds per connection and can be at capacity. Wait and retry, or connect a key.</p></details>
+      <details><summary>Why can't I add reference images?</summary><p>Only models that accept image input from your device show the reference gallery. Use Filters → “Upload from device”. Your saved references stay in the gallery either way.</p></details>
+      <details><summary>Can my AI agent use this?</summary><p>There is no Pollen Studio server or API. Open Advanced → Copy as code → <b>Agent</b> for a short brief your agent can follow to call Pollinations directly, or use the curl, JavaScript and Python versions.</p></details>
+      <details><summary>How fresh is the model list?</summary><p>The app loads the live list from gen.pollinations.ai each visit. A snapshot is refreshed daily by a GitHub Action as a fallback.</p></details>
+      <details><summary>How do I move my work to another device?</summary><p>Storage → Export all, then Restore from file on the other device.</p></details>
+    </div>
+  </section>
+
+  <div id="modal" class="modal" hidden role="dialog" aria-modal="true" aria-label="Item">
+    <div class="modal-box"><button type="button" class="modal-x" id="modal-x" aria-label="Close">×</button><div id="modal-body"></div></div>
+  </div>
+
   <footer class="foot">
-    <p>No cookies, no localStorage, no tracking. Your key and images live in this tab's memory only.</p>
+    <p>No cookies, no tracking, no server. Your work is kept in this browser only (see Storage). Your key is not saved unless you choose to.</p>
+    <p class="apps" id="apps">More by Daniel: <a href="https://consensus-forge.pollinations.app" target="_blank" rel="noopener">Consensus Forge</a> · <a href="https://caption-trap.pollinations.app" target="_blank" rel="noopener">Caption Trap</a> · <a href="https://grok-personas.pollinations.app" target="_blank" rel="noopener">Drunk Grok vs Toxic Ex</a> · <a href="https://make-it-worse.pollinations.app" target="_blank" rel="noopener">Make It Worse</a> · <a href="https://veto-chain.pollinations.app" target="_blank" rel="noopener">Veto Chain</a> · <a href="https://danieljbinns.github.io/gamesmith/" target="_blank" rel="noopener">GameSmith</a> · <a href="https://danieljbinns.github.io/voice-gym/" target="_blank" rel="noopener">Voice Gym</a> · <a href="https://danieljbinns.github.io/point-and-ask/" target="_blank" rel="noopener">Point and Ask</a> · <a href="https://danieljbinns.github.io/pocket-field-guide/" target="_blank" rel="noopener">Pocket Field Guide</a> · <a href="https://danieljbinns.github.io/skyhive/" target="_blank" rel="noopener">SkyHive</a></p>
     <p><a class="credit" href="https://pollinations.ai/?ref=badge" target="_blank" rel="noopener">Built with <b>pollinations.ai</b></a> · <a href="https://github.com/danieljbinns/pollen-studio" target="_blank" rel="noopener">Source</a><span id="tip-wrap" hidden> · <a id="tip-link" href="#" target="_blank" rel="noopener">☕ Tip the maker</a></span></p>
   </footer>
 </body>
