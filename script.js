@@ -8,7 +8,7 @@
   var ENTER = 'https://enter.pollinations.ai';
   var CLASSIC = 'https://image.pollinations.ai/prompt/';
   var CLASSIC_ID = '__classic__';
-  var VERSION = '4';
+  var VERSION = '5';
   var UPLOAD_TYPES = ['image/png', 'image/jpeg', 'image/webp'], UPLOAD_MAX = 10 * 1024 * 1024, UPLOAD_TOTAL = 20 * 1024 * 1024;
   var AUTH_STATE = 'ps_oauth_state'; // only used if the popup is blocked; removed on return
   var $ = function (s) { return document.querySelector(s); };
@@ -543,8 +543,7 @@
     state.touched = true; validate();
     if (Object.keys(state.errors).length) { refresh(); return; }
     if (!isClassic(m) && !state.key) { startConnect(); return; }
-    if (!state.seedLocked) state.nextSeed = randomSeed();
-    var seedUsed = seedFor();
+    var seedUsed = seedFor(); // the seed shown in the API view; a fresh one is rolled after each request
     if (!state.seedLocked && $('#f-seed')) { $('#f-seed').value = ''; $('#f-seed').placeholder = 'random · last ' + seedUsed; state.values.seed = ''; }
     state.lastSeed = seedUsed;
     var req = buildRequest(), ctrl = new AbortController(), timeoutMs = req.video ? 600000 : 240000;
