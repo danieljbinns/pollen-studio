@@ -8,7 +8,7 @@
   var ENTER = 'https://enter.pollinations.ai';
   var CLASSIC = 'https://image.pollinations.ai/prompt/';
   var CLASSIC_ID = '__classic__';
-  var VERSION = '8';
+  var VERSION = '9';
   var UPLOAD_TYPES = ['image/png', 'image/jpeg', 'image/webp'], UPLOAD_MAX = 10 * 1024 * 1024, UPLOAD_TOTAL = 20 * 1024 * 1024;
   var AUTH_STATE = 'ps_oauth_state'; // only used if the popup is blocked; removed on return
   var $ = function (s) { return document.querySelector(s); };

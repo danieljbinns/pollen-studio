@@ -48,7 +48,7 @@ input.invalid,select.invalid,textarea.invalid{border-color:var(--bad)}
 .badge.quest{color:var(--okt);border-color:var(--ok)}
 .badge.warn{color:var(--warn);border-color:var(--warn)}
 .price{display:flex;align-items:baseline;gap:8px;margin-top:8px;padding-top:8px;border-top:1px dashed var(--line)}
-.price b{font-size:18px;color:var(--acc)}
+.price b{font-size:18px;color:var(--link)}
 .price .muted{font-size:12px}
 .rates{font-size:12px;color:var(--muted);margin-top:4px}
 .sub{font-size:14px;margin:6px 0 10px}
@@ -60,7 +60,7 @@ input.invalid,select.invalid,textarea.invalid{border-color:var(--bad)}
 .actions{display:flex;gap:10px;margin-top:16px}
 .note{font-size:12px;color:var(--muted);min-height:1em;margin:8px 0 0}
 .tip{display:inline-block;position:relative;color:var(--muted);cursor:help;font-weight:400;margin-left:2px;outline:none}
-.tip:hover,.tip:focus{color:var(--acc)}
+.tip:hover,.tip:focus{color:var(--link)}
 .tip::after{content:attr(data-tip);position:absolute;left:50%;bottom:calc(100% + 8px);transform:translateX(-50%);width:max-content;max-width:270px;background:var(--tipbg);color:var(--text);border:1px solid var(--line);padding:8px 10px;border-radius:8px;font-size:12px;line-height:1.4;font-weight:400;white-space:normal;box-shadow:0 8px 24px #0008;opacity:0;pointer-events:none;transition:opacity .12s;z-index:20}
 .tip:hover::after,.tip:focus::after{opacity:1}
 .output{display:flex;flex-direction:column;gap:12px;min-width:0}
@@ -94,7 +94,7 @@ select{min-height:44px}
 .drop{border:1.5px dashed var(--line);border-radius:12px;padding:14px;text-align:center;font-size:13px;color:var(--muted);cursor:pointer;background:var(--bg)}
 .drop:hover,.drop:focus,.drop.over{border-color:var(--acc);color:var(--text);outline:none}
 .drop.full{opacity:.5;pointer-events:none}
-.drop b{color:var(--acc)}
+.drop b{color:var(--link)}
 .up-list{display:flex;flex-direction:column;gap:6px;margin-top:8px}
 .up-item{display:flex;align-items:center;gap:10px;background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:6px 8px;font-size:12px}
 .up-item img{width:44px;height:44px;object-fit:cover;border-radius:6px}

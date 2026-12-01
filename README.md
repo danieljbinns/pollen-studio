@@ -68,7 +68,7 @@ The key is always masked. The code reads `POLLINATIONS_API_KEY` from the environ
 - **Free path:** with no key, the Image tab uses the free Classic API (`image.pollinations.ai`, about one image every 45 s), with a random seed per image.
 
 ## Model snapshots
-The app fetches the live catalogs on every visit. `models.json`, `models-text.json` and `models-audio.json` are fallbacks. They're refreshed daily by `.github/workflows/update-models.yml`, which commits only when something changed.
+The app fetches the live catalogs on every visit. `models.json`, `models-text.json` and `models-audio.json` are fallbacks. A daily GitHub Action (`update-models.yml`, to be placed in `.github/workflows/`) refreshes them and commits only when something changed.
 
 ## Files
 - `index.html`

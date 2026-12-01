@@ -33,7 +33,7 @@
   function fetchJson(url, ms) { const c = new AbortController(); const t = setTimeout(() => c.abort(), ms || 12000); return fetch(url, { signal: c.signal }).then((r) => { if (!r.ok) throw new Error(r.status); return r.json(); }).finally(() => clearTimeout(t)); }
   function loadCatalog(kind) {
     if (cat[kind]) return Promise.resolve(cat[kind]);
-    const live = GEN + '/' + kind + '/models', snap = 'models-' + kind + '.json?v=8';
+    const live = GEN + '/' + kind + '/models', snap = 'models-' + kind + '.json?v=9';
     return fetchJson(live).catch(() => fetchJson(snap)).then((l) => { cat[kind] = (l || []).filter((m) => m && m.name && !(m.health && m.health.status === 'down')); return cat[kind]; });
   }
   function healthRank(m) { const h = m.health && m.health.status; return h === 'healthy' ? 1 : (!h || h === 'unknown') ? 2 : 3; }
