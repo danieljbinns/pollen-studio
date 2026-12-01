@@ -395,7 +395,7 @@
     return { url: GEN + path + encodeURIComponent(p) + qs(q), classic: false, video: isVideo(m) };
   }
   function qs(q) { return q.length ? '?' + q.map(function (kv) { return encodeURIComponent(kv[0]) + '=' + encodeURIComponent(kv[1]); }).join('&') : ''; }
-  function maskedKey() { return state.key ? 'sk_' + '•'.repeat(8) + state.key.slice(-4) : 'YOUR_API_KEY'; }
+  function maskedKey() { return state.key ? 'sk_••••••••••••' : 'YOUR_API_KEY'; }
   function renderApi() {
     var r = buildRequest(), out;
     var ext = r.video ? 'mp4' : 'jpg';
